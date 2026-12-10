@@ -1,17 +1,26 @@
 const mongoose = require('mongoose');
 
 const triageSchema = new mongoose.Schema({
+  patientId: String,
   patientName: {
     type: String,
     required: true
   },
   patientAge: Number,
   patientGender: String,
+  patientDetails: String,
   village: String,
+  ashaId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
   ashaName: {
     type: String,
     required: true
   },
+  language: String,
+  transcript: String,
+  translation: String,
   urgency: {
     type: String,
     enum: ['Red', 'Yellow', 'Green'],
@@ -33,6 +42,10 @@ const triageSchema = new mongoose.Schema({
     enum: ['pending', 'verified', 'modified'],
     default: 'pending'
   },
+  verifiedById: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
   verifiedBy: String,
   verifiedAt: Date,
   doctorUrgency: String,
@@ -41,6 +54,7 @@ const triageSchema = new mongoose.Schema({
   txHash: String,
   blockNumber: Number,
   dataHash: String,
+  anchoredAt: Date,
   coordinates: {
     latitude: Number,
     longitude: Number

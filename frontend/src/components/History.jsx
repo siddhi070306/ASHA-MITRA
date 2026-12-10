@@ -60,7 +60,7 @@ export default function History({
                   const currentUrgency = item.doctorUrgency || item.urgency;
 
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/50 transition-colors">
+                    <tr key={item.id || item._id} className="hover:bg-slate-50/50 transition-colors">
                       <td className="px-6 py-4">
                         <span className="font-bold text-[#0A2540] block">{item.patientName}</span>
                         <span className="text-[10px] text-slate-500 font-semibold">{item.patientDetails}</span>

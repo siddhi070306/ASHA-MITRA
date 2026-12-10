@@ -110,7 +110,7 @@ export default function DoctorDashboard({
       doctorMessage: docMessage.trim()
     };
 
-    await onVerifyTriage(verifyingTriage.id, verificationPayload);
+    await onVerifyTriage(verifyingTriage.id || verifyingTriage._id, verificationPayload);
 
     setSubmitting(false);
     setVerifyingTriage(null);
@@ -331,7 +331,7 @@ export default function DoctorDashboard({
 
                 return (
                   <div 
-                    key={item.id}
+                    key={item.id || item._id}
                     onClick={() => setSelectedHistoryItem(item)}
                     className={`bg-white border-2 rounded-3xl p-5 shadow-soft hover:shadow-lg transition-all flex flex-col justify-between cursor-pointer ${
                       !isVerified 
@@ -345,7 +345,11 @@ export default function DoctorDashboard({
                         <div>
                           <div className="flex items-center gap-2">
                             <h3 className="font-heading font-extrabold text-base text-[#0A2540]">{item.patientName}</h3>
-                            <span className="text-xs text-slate-500 font-semibold">({item.patientDetails})</span>
+                            {(item.patientDetails || item.patientAge) && (
+                              <span className="text-xs text-slate-500 font-semibold">
+                                ({item.patientDetails || `${item.patientAge} years · ${item.patientGender || ''}`})
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-slate-400 font-medium flex items-center gap-1 mt-0.5">
                             <MapPin className="w-3.5 h-3.5 text-slate-400" />

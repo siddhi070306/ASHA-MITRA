@@ -4,6 +4,7 @@ import { generateSHA256, generateTxHash } from '../blockchain/crypto';
 import { getNearbyHospitals, getNearbyHospitalsAsync } from '../utils/hospitals';
 import { useLanguage } from '../context/LanguageContext';
 import { API_BASE_URL } from '../config';
+import { authFetch } from '../utils/authFetch';
 import { formatDateTime } from '../utils/dateUtils';
 
 const INDIAN_LANGUAGES = [
@@ -434,7 +435,7 @@ export default function VoiceTriageModal({ isOpen, onClose, patient, onSaveTriag
       recordedBase64Ref.current = base64Audio;
 
       const selectedLangObj = INDIAN_LANGUAGES.find(l => l.code === selectedLanguage);
-      const response = await fetch(`${API_BASE_URL}/api/speech-to-text`, {
+      const response = await authFetch('/api/speech-to-text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -496,7 +497,7 @@ export default function VoiceTriageModal({ isOpen, onClose, patient, onSaveTriag
 
     try {
       const selectedLangObj = INDIAN_LANGUAGES.find(l => l.code === selectedLanguage);
-      const res = await fetch(`${API_BASE_URL}/api/analyze-triage`, {
+      const res = await authFetch('/api/analyze-triage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -562,8 +563,10 @@ export default function VoiceTriageModal({ isOpen, onClose, patient, onSaveTriag
       const block = Math.floor(Math.random() * 2000000) + 48000000;
       
       onSaveTriage({
-        patientId: currentPatient?.id || Date.now().toString(),
+        patientId: currentPatient?.id || currentPatient?._id || Date.now().toString(),
         patientName: currentPatient?.name || 'Registered Patient',
+        patientAge: currentPatient?.age,
+        patientGender: currentPatient?.gender,
         patientDetails: currentPatient ? `${currentPatient.age} years · ${currentPatient.gender}` : 'Details captured',
         village: currentPatient?.village || userLocationName || user?.location || 'Local Sector',
         date: formatDateTime(new Date()),

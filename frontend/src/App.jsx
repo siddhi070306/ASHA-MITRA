@@ -17,6 +17,7 @@ import { useLanguage } from './context/LanguageContext';
 import { formatDateTime } from './utils/dateUtils';
 import './App.css';
 import { API_BASE_URL } from './config';
+import { authFetch } from './utils/authFetch';
 
 
 
@@ -34,8 +35,24 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [user, setUser] = useState(() => {
-    const saved = localStorage.getItem('asha_user');
-    return saved ? JSON.parse(saved) : null;
+    try {
+      const token = localStorage.getItem('token');
+      const saved = localStorage.getItem('asha_user');
+      localStorage.removeItem('asha_registered_users');
+      if (!saved || !token || token.startsWith('offline-token-')) {
+        localStorage.removeItem('asha_user');
+        localStorage.removeItem('token');
+        return null;
+      }
+      const parsed = JSON.parse(saved);
+      if (parsed && parsed.password) {
+        delete parsed.password;
+        localStorage.setItem('asha_user', JSON.stringify(parsed));
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
   });
 
   // User Real-time Geolocation Coordinates & Manual Lock State
@@ -57,31 +74,39 @@ function App() {
     return savedUser ? JSON.parse(savedUser).location || 'Locating...' : 'Locating...';
   });
 
-  // Registered ASHA/Doctor workers state
-  const [registeredUsers, setRegisteredUsers] = useState(() => {
-    const saved = localStorage.getItem('asha_registered_users');
-    return saved ? JSON.parse(saved) : [];
-  });
-
   // Global UI State
   const [currentView, setCurrentView] = useState('home'); // home, patients, add-patient, history
   const [toast, setToast] = useState(null);
 
-  // Data State with LocalStorage persistence (Seeded with sample data for judges)
+  // Data State scoped per logged-in user ID
   const [patients, setPatients] = useState(() => {
-    const saved = localStorage.getItem('asha_patients');
-    if (saved) {
-      try { const parsed = JSON.parse(saved); if (Array.isArray(parsed)) return parsed; } catch(e) {}
+    try {
+      localStorage.removeItem('asha_patients');
+      const savedUser = localStorage.getItem('asha_user');
+      const parsedUser = savedUser ? JSON.parse(savedUser) : null;
+      const key = parsedUser?.id ? `asha_patients_${parsedUser.id}` : null;
+      if (!key) return [];
+      const saved = localStorage.getItem(key);
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
     }
-    return [];
   });
 
   const [triageHistory, setTriageHistory] = useState(() => {
-    const saved = localStorage.getItem('asha_triage_history');
-    if (saved) {
-      try { const parsed = JSON.parse(saved); if (Array.isArray(parsed)) return parsed; } catch(e) {}
+    try {
+      localStorage.removeItem('asha_triage_history');
+      const savedUser = localStorage.getItem('asha_user');
+      const parsedUser = savedUser ? JSON.parse(savedUser) : null;
+      const key = parsedUser?.id ? `asha_triage_history_${parsedUser.id}` : null;
+      if (!key) return [];
+      const saved = localStorage.getItem(key);
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
     }
-    return [];
   });
 
   // Search & Modal State
@@ -89,14 +114,18 @@ function App() {
   const [isTriageModalOpen, setIsTriageModalOpen] = useState(false);
   const [triagePatient, setTriagePatient] = useState(null);
 
-  // Sync to LocalStorage
+  // Sync to user-scoped LocalStorage
   useEffect(() => {
-    localStorage.setItem('asha_patients', JSON.stringify(patients));
-  }, [patients]);
+    if (user?.id) {
+      localStorage.setItem(`asha_patients_${user.id}`, JSON.stringify(patients));
+    }
+  }, [patients, user?.id]);
 
   useEffect(() => {
-    localStorage.setItem('asha_triage_history', JSON.stringify(triageHistory));
-  }, [triageHistory]);
+    if (user?.id) {
+      localStorage.setItem(`asha_triage_history_${user.id}`, JSON.stringify(triageHistory));
+    }
+  }, [triageHistory, user?.id]);
 
   const lastGeocodedCoordsRef = useRef(null);
 
@@ -219,8 +248,9 @@ function App() {
     setLoading(true);
 
     const cleanPhone = newUserData.phone ? newUserData.phone.trim().replace(/[\s-]/g, '') : '';
+    const cleanEmail = newUserData.email ? newUserData.email.trim().toLowerCase() : '';
     const cleanPass = newUserData.password ? newUserData.password.trim() : '';
-    const cleanedData = { ...newUserData, phone: cleanPhone, password: cleanPass };
+    const cleanedData = { ...newUserData, phone: cleanPhone, email: cleanEmail, password: cleanPass };
 
     try {
       const response = await fetch(`${API_BASE_URL}/api/auth/register`, {
@@ -243,78 +273,21 @@ function App() {
         throw new Error(data.error || 'Registration failed');
       }
 
-      // Preserve password in cached user profile for offline login fallback
-      const registeredUser = {
-        ...cleanedData,
-        ...(data.user || {}),
-        password: cleanPass
-      };
+      const registeredUser = { ...(data.user || {}) };
+      delete registeredUser.password;
 
       if (registeredUser.coordinates) {
         registerDynamicVillage(registeredUser.location, registeredUser.coordinates.latitude, registeredUser.coordinates.longitude);
         updateLocation(registeredUser.coordinates, registeredUser.location, true);
       }
 
-      setRegisteredUsers(prev => {
-        const filtered = prev.filter(u => u.phone !== registeredUser.phone);
-        const updated = [registeredUser, ...filtered];
-        localStorage.setItem('asha_registered_users', JSON.stringify(updated));
-        return updated;
-      });
-
       setUser(registeredUser);
-      localStorage.setItem('token', data.token || ('offline-token-' + (registeredUser.id || Date.now())));
+      localStorage.setItem('token', data.token);
       localStorage.setItem('asha_user', JSON.stringify(registeredUser));
       showToast(data.message || 'Account registered successfully!');
     } catch (err) {
-      // If server explicitly rejected due to invalid input, display error
-      if (err.message && (err.message.includes('different password') || err.message.includes('valid') || err.message.includes('required'))) {
-        setError(err.message);
-        throw err;
-      }
-
-      // Offline / local fallback or local re-registration check
-      const existingLocalUser = registeredUsers.find(u => u.phone === cleanPhone);
-      if (existingLocalUser) {
-        if (!existingLocalUser.password || existingLocalUser.password === cleanPass) {
-          const updatedUser = { ...existingLocalUser, password: cleanPass };
-          setUser(updatedUser);
-          localStorage.setItem('token', 'offline-token-' + (updatedUser.id || updatedUser._id || Date.now()));
-          localStorage.setItem('asha_user', JSON.stringify(updatedUser));
-          if (updatedUser.coordinates) {
-            registerDynamicVillage(updatedUser.location, updatedUser.coordinates.latitude, updatedUser.coordinates.longitude);
-            updateLocation(updatedUser.coordinates, updatedUser.location, true);
-          }
-          showToast('Account already registered — Logged in successfully!');
-          return;
-        } else {
-          const errMsg = 'A user with this phone number is already registered with a different password.';
-          setError(errMsg);
-          throw new Error(errMsg);
-        }
-      }
-
-      const newUser = {
-        id: Date.now(),
-        ...cleanedData,
-        password: cleanPass
-      };
-
-      if (newUser.coordinates) {
-        registerDynamicVillage(newUser.location, newUser.coordinates.latitude, newUser.coordinates.longitude);
-        updateLocation(newUser.coordinates, newUser.location, true);
-      }
-
-      setRegisteredUsers(prev => {
-        const updated = [newUser, ...prev];
-        localStorage.setItem('asha_registered_users', JSON.stringify(updated));
-        return updated;
-      });
-
-      setUser(newUser);
-      localStorage.setItem('token', 'offline-token-' + newUser.id);
-      localStorage.setItem('asha_user', JSON.stringify(newUser));
-      showToast('Account created successfully!');
+      setError(err.message || 'Registration failed. Please check your connection and try again.');
+      throw err;
     } finally {
       setLoading(false);
     }
@@ -366,25 +339,15 @@ function App() {
       }
 
       if (!response.ok) {
-        // If server explicitly rejected credentials, show the server error
         throw new Error(data.error || 'Login failed. Please check your credentials.');
       }
 
-      const loggedInUser = {
-        ...data.user,
-        password: cleanPass
-      };
+      const loggedInUser = { ...(data.user || {}) };
+      delete loggedInUser.password;
 
       setUser(loggedInUser);
       localStorage.setItem('token', data.token);
       localStorage.setItem('asha_user', JSON.stringify(loggedInUser));
-
-      setRegisteredUsers(prev => {
-        const filtered = prev.filter(u => u.phone !== loggedInUser.phone);
-        const updated = [loggedInUser, ...filtered];
-        localStorage.setItem('asha_registered_users', JSON.stringify(updated));
-        return updated;
-      });
 
       if (loggedInUser.coordinates) {
         registerDynamicVillage(loggedInUser.location, loggedInUser.coordinates.latitude, loggedInUser.coordinates.longitude);
@@ -392,136 +355,139 @@ function App() {
       }
       showToast(`Welcome back, ${loggedInUser.name}!`);
     } catch (err) {
-      // Offline fallback: check locally registered users if server is completely unreachable
-      const foundUser = registeredUsers.find(u => u.phone === cleanPhone);
-      if (foundUser) {
-        if (foundUser.password && foundUser.password === cleanPass) {
-          const updatedUser = { ...foundUser };
-          setUser(updatedUser);
-          localStorage.setItem('token', 'offline-token-' + (updatedUser.id || updatedUser._id || Date.now()));
-          localStorage.setItem('asha_user', JSON.stringify(updatedUser));
-          if (updatedUser.coordinates) {
-            registerDynamicVillage(updatedUser.location, updatedUser.coordinates.latitude, updatedUser.coordinates.longitude);
-            updateLocation(updatedUser.coordinates, updatedUser.location, true);
-          }
-          showToast(`Welcome! Logged in offline as ${updatedUser.name}`);
-          return;
-        } else {
-          setError('Incorrect password for this mobile number.');
-          return;
-        }
-      }
-      setError(err.message || 'This mobile number is not registered. Please register first.');
+      setError(err.message || 'Unable to sign in. Please verify your credentials and server connection.');
     } finally {
       setLoading(false);
     }
   };
 
   const handleGoogleLoginSuccess = (userData, token) => {
-    setUser(userData);
+    const cleanUser = { ...(userData || {}) };
+    delete cleanUser.password;
+    setUser(cleanUser);
     localStorage.setItem('token', token);
-    localStorage.setItem('asha_user', JSON.stringify(userData));
+    localStorage.setItem('asha_user', JSON.stringify(cleanUser));
 
-    setRegisteredUsers(prev => {
-      const filtered = prev.filter(u => u.phone !== userData.phone && u.googleId !== userData.googleId);
-      const updated = [userData, ...filtered];
-      localStorage.setItem('asha_registered_users', JSON.stringify(updated));
-      return updated;
-    });
-
-    if (userData.coordinates) {
-      registerDynamicVillage(userData.location, userData.coordinates.latitude, userData.coordinates.longitude);
-      updateLocation(userData.coordinates, userData.location, true);
+    if (cleanUser.coordinates) {
+      registerDynamicVillage(cleanUser.location, cleanUser.coordinates.latitude, cleanUser.coordinates.longitude);
+      updateLocation(cleanUser.coordinates, cleanUser.location, true);
     }
     showToast('Logged in successfully via Google!');
   };
 
-  const handleLogout = () => {
+  const handleLogout = (reasonMessage = null) => {
     setUser(null);
     setPhone('');
     setPassword('');
+    setPatients([]);
+    setTriageHistory([]);
+    setSelectedHistoryItem(null);
+    setCurrentView('home');
     localStorage.removeItem('token');
     localStorage.removeItem('asha_user');
-    showToast('Signed out successfully.');
+    showToast(typeof reasonMessage === 'string' ? reasonMessage : 'Signed out successfully.', typeof reasonMessage === 'string' ? 'error' : 'success');
   };
 
-  // Fetch Patients & Triage History directly from MongoDB Atlas Backend on User Login
-  // Merges API data with any locally-created records using deduplication by id/_id
   useEffect(() => {
-    if (user) {
-      // Helper: merge API data with local records, API data takes priority for duplicates
-      const mergeRecords = (apiData, localData) => {
-        const idMap = new Map();
-        // Add local records first
-        localData.forEach(item => {
-          const key = item._id || item.id;
-          if (key) idMap.set(key, item);
-        });
-        // API records overwrite local duplicates
-        apiData.forEach(item => {
-          const key = item._id || item.id;
-          if (key) idMap.set(key, item);
-        });
-        return Array.from(idMap.values());
-      };
+    const onUnauthorized = () => {
+      handleLogout('Session expired. Please sign in again.');
+    };
+    window.addEventListener('asha-unauthorized', onUnauthorized);
+    return () => window.removeEventListener('asha-unauthorized', onUnauthorized);
+  }, []);
 
-      // Fetch Patients from MongoDB
-      fetch(`${API_BASE_URL}/api/patients`)
-        .then(res => res.ok ? res.json() : null)
-        .then(data => {
-          if (Array.isArray(data)) {
-            setPatients(prev => mergeRecords(data, prev));
-          }
-        })
-        .catch(err => console.warn('Could not fetch patients from MongoDB backend, using local cache:', err));
-
-      // Fetch Triage History from MongoDB
-      fetch(`${API_BASE_URL}/api/triage`)
-        .then(res => res.ok ? res.json() : null)
-        .then(data => {
-          if (Array.isArray(data)) {
-            setTriageHistory(prev => mergeRecords(data, prev));
-          }
-        })
-        .catch(err => console.warn('Could not fetch triage history from MongoDB backend, using local cache:', err));
-    }
-  }, [user]);
-
-  const handleAddPatient = async (patientData, andStartTriage) => {
-    let createdPatient = null;
+  // Fetch authoritative Patients & Triage History from Backend for the current account,
+  // and keep ASHA & Doctor dashboards synced on view switches, focus, and polling.
+  const syncAccountData = async (activeUserId) => {
+    if (!activeUserId) return;
     try {
-      const response = await fetch(`${API_BASE_URL}/api/patients`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...patientData,
-          createdBy: user?.id
-        })
-      });
-      if (response.ok) {
-        createdPatient = await response.json();
+      const [patientsRes, triageRes] = await Promise.all([
+        authFetch('/api/patients'),
+        authFetch('/api/triage')
+      ]);
+
+      if (patientsRes.ok) {
+        const patientsData = await patientsRes.json();
+        if (Array.isArray(patientsData)) {
+          setPatients(patientsData);
+        }
+      }
+
+      if (triageRes.ok) {
+        const triageData = await triageRes.json();
+        if (Array.isArray(triageData)) {
+          setTriageHistory(triageData);
+        }
       }
     } catch (err) {
-      console.warn('Backend patient save offline fallback:', err);
+      console.warn('Could not sync records from backend, using cached data:', err);
+    }
+  };
+
+  useEffect(() => {
+    if (!user?.id) {
+      setPatients([]);
+      setTriageHistory([]);
+      return;
     }
 
-    if (!createdPatient) {
-      createdPatient = {
-        id: Date.now().toString(),
-        ...patientData,
-        village: patientData.village || userLocationName || 'Active Sector',
-        phone: patientData.phone || 'Not provided'
-      };
+    // Load user-scoped cache immediately while fresh server data loads
+    try {
+      const cachedPatients = JSON.parse(localStorage.getItem(`asha_patients_${user.id}`) || '[]');
+      const cachedTriages = JSON.parse(localStorage.getItem(`asha_triage_history_${user.id}`) || '[]');
+      setPatients(Array.isArray(cachedPatients) ? cachedPatients : []);
+      setTriageHistory(Array.isArray(cachedTriages) ? cachedTriages : []);
+    } catch {
+      setPatients([]);
+      setTriageHistory([]);
     }
 
-    setPatients(prev => [createdPatient, ...prev]);
-    showToast('Patient registered successfully!');
+    syncAccountData(user.id);
 
-    if (andStartTriage) {
-      setTriagePatient(createdPatient);
-      setIsTriageModalOpen(true);
-    } else {
-      setCurrentView('patients');
+    const onFocus = () => syncAccountData(user.id);
+    window.addEventListener('focus', onFocus);
+    const intervalId = setInterval(() => syncAccountData(user.id), 15000);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      clearInterval(intervalId);
+    };
+  }, [user?.id]);
+
+  const handleAddPatient = async (patientData, andStartTriage) => {
+    const payload = {
+      ...patientData,
+      name: (patientData.name || '').trim(),
+      village: (patientData.village || '').trim() || userLocationName || user?.location || 'Active Sector',
+      phone: (patientData.phone || '').trim() || 'Not provided',
+      createdBy: user?.id
+    };
+
+    try {
+      const response = await authFetch('/api/patients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.error || 'Failed to register patient in database.', 'error');
+        return;
+      }
+
+      setPatients(prev => [data, ...prev.filter(p => (p.id || p._id) !== (data.id || data._id))]);
+      showToast('Patient registered and saved to database!');
+
+      if (andStartTriage) {
+        setTriagePatient(data);
+        setIsTriageModalOpen(true);
+      } else {
+        setCurrentView('patients');
+      }
+    } catch (err) {
+      console.error('Backend patient save failed:', err);
+      showToast('Network error: could not save patient to database.', 'error');
     }
   };
 
@@ -532,30 +498,25 @@ function App() {
       ...triageData
     };
 
-    let newTriageRecord = null;
     try {
-      const response = await fetch(`${API_BASE_URL}/api/triage`, {
+      const response = await authFetch('/api/triage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (response.ok) {
-        newTriageRecord = await response.json();
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.error || 'Failed to save triage record to database.', 'error');
+        return;
       }
+
+      setTriageHistory(prev => [data, ...prev.filter(t => (t.id || t._id) !== (data.id || data._id))]);
+      showToast('Triage assessment saved and sent to Doctor Dashboard!');
+      setCurrentView('history');
     } catch (err) {
-      console.warn('Backend triage save offline fallback:', err);
+      console.error('Backend triage save failed:', err);
+      showToast('Network error: could not save triage to database.', 'error');
     }
-
-    if (!newTriageRecord) {
-      newTriageRecord = {
-        id: Date.now().toString(),
-        ...payload
-      };
-    }
-
-    setTriageHistory(prev => [newTriageRecord, ...prev]);
-    showToast('Triage assessment compiled and saved!');
-    setCurrentView('history');
   };
 
   const handleResolveTriage = (triageId) => {
@@ -565,44 +526,31 @@ function App() {
 
   const handleVerifyTriage = async (triageId, verificationData) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/triage/${triageId}/verify`, {
+      const response = await authFetch(`/api/triage/${triageId}/verify`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(verificationData)
       });
-      if (response.ok) {
-        const updated = await response.json();
-        setTriageHistory(prev => prev.map(t => (t.id === triageId || t._id === triageId) ? updated : t));
-        showToast('Triage verified and message sent to ASHA Worker!');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.error || 'Failed to save verification to database.', 'error');
         return;
       }
-    } catch (err) {
-      console.warn('Backend verification call failed, updating local state:', err);
-    }
 
-    setTriageHistory(prev => prev.map(t => {
-      if (t.id === triageId || t._id === triageId) {
-        return {
-          ...t,
-          doctorVerificationStatus: 'verified',
-          verifiedBy: verificationData.verifiedBy,
-          verifiedAt: new Date().toISOString(),
-          doctorUrgency: verificationData.doctorUrgency || t.urgency,
-          doctorSymptoms: verificationData.doctorSymptoms || t.symptoms,
-          doctorMessage: verificationData.doctorMessage
-        };
-      }
-      return t;
-    }));
-    showToast('Triage verified and message sent to ASHA Worker!');
+      setTriageHistory(prev => prev.map(t => (t.id === triageId || t._id === triageId) ? data : t));
+      showToast('Triage verified and saved! ASHA worker will see it on their dashboard.');
+    } catch (err) {
+      console.error('Backend verification call failed:', err);
+      showToast('Network error: could not save verification to database.', 'error');
+    }
   };
 
   // Role Checks & Stats Counters (2 Roles: ASHA Worker vs Doctor)
   const isASHA = user?.role === 'ASHA Worker' || user?.role === 'ASHA';
   const isDoctor = !isASHA;
 
-  const displayHistory = isASHA 
-    ? triageHistory.filter(t => t.ashaName === user.name) 
+  const displayHistory = isASHA
+    ? triageHistory.filter(t => (t.ashaId && user?.id ? String(t.ashaId) === String(user.id) : t.ashaName === user.name))
     : triageHistory;
 
   const triagesTodayCount = displayHistory.length;

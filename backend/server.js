@@ -1,11 +1,17 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const fs = require('fs');
-const path = require('path');
 const { analyzeSpokenTriage } = require('./llm/openrouter');
+const { SECRET_KEY, authenticateToken, requireRole } = require('./middleware/auth');
+const { sendPasswordResetOtpEmail } = require('./utils/mailer');
 
 const User = require('./models/User');
 const Patient = require('./models/Patient');
@@ -13,12 +19,71 @@ const Triage = require('./models/Triage');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SECRET_KEY = process.env.JWT_SECRET || 'asha-mitra-secret-key';
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/asha_mitra';
 const USERS_FILE = path.join(__dirname, 'users.json');
 
-app.use(cors());
-app.use(express.json());
+const BCRYPT_ROUNDS = 12;
+const MAX_FAILED_LOGINS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000;
+const OTP_EXPIRY_MS = 10 * 60 * 1000;
+const OTP_COOLDOWN_MS = 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
+const DUMMY_BCRYPT_HASH = '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7e1k1nJ5R6O7q9P6jM7J5J5J5J5J5J.';
+
+app.set('trust proxy', 1);
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' }
+}));
+
+const allowedOrigins = (process.env.ALLOWED_ORIGIN || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.length > 0) {
+      return allowedOrigins.includes(origin)
+        ? callback(null, true)
+        : callback(new Error('Not allowed by CORS'));
+    }
+    const devOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://127.0.0.1:3000'];
+    if (devOrigins.includes(origin) || (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Not allowed by CORS'));
+  },
+  credentials: true
+}));
+
+app.use('/api/speech-to-text', express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '2mb' }));
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Please try again in 15 minutes.' }
+});
+
+const otpRequestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many OTP requests. Please wait 15 minutes before trying again.' }
+});
+
+const otpVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many OTP verification attempts. Please try again later.' }
+});
 
 let isMongoConnected = false;
 
@@ -54,46 +119,205 @@ function saveJsonUsers(users) {
   }
 }
 
+// Security & User Store Helpers
+function isValidEmail(email) {
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
 
+function normalizeEmail(email) {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+function normalizePhone(phone) {
+  return typeof phone === 'string' ? phone.trim().replace(/[\s-]/g, '') : '';
+}
+
+function validatePasswordStrength(password) {
+  if (typeof password !== 'string') return 'Password is required.';
+  if (password.length < 8) return 'Password must be at least 8 characters long.';
+  if (password.length > 128) return 'Password must be 128 characters or fewer.';
+  if (!/[A-Z]/.test(password)) return 'Password must include at least one uppercase letter.';
+  if (!/[a-z]/.test(password)) return 'Password must include at least one lowercase letter.';
+  if (!/[0-9]/.test(password)) return 'Password must include at least one number.';
+  if (!/[^A-Za-z0-9]/.test(password)) return 'Password must include at least one special character.';
+  return null;
+}
+
+function hashOtpOrJti(value) {
+  return crypto.createHmac('sha256', SECRET_KEY).update(String(value)).digest('hex');
+}
+
+function timingSafeEqualHex(hexA, hexB) {
+  if (!hexA || !hexB || typeof hexA !== 'string' || typeof hexB !== 'string') return false;
+  const bufA = Buffer.from(hexA, 'hex');
+  const bufB = Buffer.from(hexB, 'hex');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  const raw = typeof user.toObject === 'function' ? user.toObject() : { ...user };
+  const id = (raw._id || raw.id || '').toString();
+  delete raw.password;
+  delete raw.resetOtpHash;
+  delete raw.resetOtpExpires;
+  delete raw.resetOtpAttempts;
+  delete raw.resetOtpRequestedAt;
+  delete raw.failedLoginAttempts;
+  delete raw.lockUntil;
+  return { ...raw, id };
+}
+
+function signSessionToken(user) {
+  const id = (user._id || user.id).toString();
+  return jwt.sign(
+    { id, phone: user.phone, role: user.role, name: user.name, purpose: 'session' },
+    SECRET_KEY,
+    { expiresIn: '24h' }
+  );
+}
+
+async function getUserAuthState(userId) {
+  if (!userId) return { exists: false };
+  if (isMongoConnected) {
+    const user = await User.findById(userId).select('passwordChangedAt');
+    return user ? { exists: true, passwordChangedAt: user.passwordChangedAt || null } : { exists: false };
+  }
+  const users = getJsonUsers();
+  const user = users.find(u => String(u.id) === String(userId));
+  return user ? { exists: true, passwordChangedAt: user.passwordChangedAt || null } : { exists: false };
+}
+
+const requireAuth = authenticateToken(getUserAuthState);
+
+async function findUserByPhone(phone, includeSecrets = false) {
+  if (isMongoConnected) {
+    const q = User.findOne({ phone });
+    return includeSecrets ? q.select('+password +resetOtpHash +resetOtpExpires +resetOtpAttempts +resetOtpRequestedAt') : q;
+  }
+  return getJsonUsers().find(u => u.phone === phone) || null;
+}
+
+async function findUserByEmail(email, includeSecrets = false) {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail) return null;
+  if (isMongoConnected) {
+    const q = User.findOne({ email: cleanEmail });
+    return includeSecrets ? q.select('+password +resetOtpHash +resetOtpExpires +resetOtpAttempts +resetOtpRequestedAt') : q;
+  }
+  return getJsonUsers().find(u => u.email && u.email.toLowerCase() === cleanEmail) || null;
+}
+
+async function findUserByGoogleOrEmail(googleId, email) {
+  const cleanEmail = normalizeEmail(email);
+  if (isMongoConnected) {
+    return User.findOne({ $or: [{ googleId }, { email: cleanEmail }] });
+  }
+  return getJsonUsers().find(u => u.googleId === googleId || (u.email && u.email.toLowerCase() === cleanEmail)) || null;
+}
+
+async function findUserById(id, includeSecrets = false) {
+  if (isMongoConnected) {
+    const q = User.findById(id);
+    return includeSecrets ? q.select('+password +resetOtpHash +resetOtpExpires +resetOtpAttempts +resetOtpRequestedAt') : q;
+  }
+  return getJsonUsers().find(u => String(u.id) === String(id)) || null;
+}
+
+async function saveUserRecord(user) {
+  if (isMongoConnected && typeof user.save === 'function') {
+    await user.save();
+    return user;
+  }
+  const users = getJsonUsers();
+  const idx = users.findIndex(u => String(u.id) === String(user.id));
+  if (idx !== -1) {
+    users[idx] = user;
+  } else {
+    users.push(user);
+  }
+  saveJsonUsers(users);
+  return user;
+}
+
+async function createUserRecord(userData) {
+  if (isMongoConnected) {
+    const geoCoord = userData.coordinates
+      ? [userData.coordinates.longitude || 80.3500, userData.coordinates.latitude || 23.8000]
+      : [80.3500, 23.8000];
+    const newUser = new User({
+      ...userData,
+      geoLocation: { type: 'Point', coordinates: geoCoord }
+    });
+    await newUser.save();
+    return newUser;
+  }
+  const users = getJsonUsers();
+  const newUser = {
+    id: Date.now().toString(),
+    failedLoginAttempts: 0,
+    lockUntil: null,
+    passwordChangedAt: null,
+    ...userData
+  };
+  users.push(newUser);
+  saveJsonUsers(users);
+  return newUser;
+}
+
+function validateDoctorInvite(role, doctorInviteCode) {
+  if (role === 'Doctor' && process.env.DOCTOR_INVITE_CODE) {
+    if (!doctorInviteCode || doctorInviteCode !== process.env.DOCTOR_INVITE_CODE) {
+      return 'Valid doctor authorization code is required to register as a Doctor.';
+    }
+  }
+  return null;
+}
 
 // Google OAuth Token Verification Helper
 async function verifyGoogleToken(idToken) {
   try {
     const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+    if (!GOOGLE_CLIENT_ID) {
+      console.error('Google token verification failed: GOOGLE_CLIENT_ID is not configured.');
+      return null;
+    }
+
     const verifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
-    
     const response = await fetch(verifyUrl);
     if (!response.ok) {
       const errText = await response.text();
       console.error('Google token verification HTTP error:', response.status, errText);
       return null;
     }
-    
+
     const payload = await response.json();
-    
-    // Perform safety checks
-    // 1. Check issuer
+
     if (payload.iss !== 'accounts.google.com' && payload.iss !== 'https://accounts.google.com') {
       console.error('Google token verification failed: Invalid issuer', payload.iss);
       return null;
     }
-    
-    // 2. Check audience (Client ID)
-    if (GOOGLE_CLIENT_ID && payload.aud !== GOOGLE_CLIENT_ID) {
-      console.error('Google token verification failed: Audience mismatch. Expected:', GOOGLE_CLIENT_ID, 'Got:', payload.aud);
+
+    if (payload.aud !== GOOGLE_CLIENT_ID) {
+      console.error('Google token verification failed: Audience mismatch.');
       return null;
     }
-    
-    // 3. Check expiration
+
     const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) {
-      console.error('Google token verification failed: Token expired. Expired at:', payload.exp, 'Current time:', now);
+    if (Number(payload.exp) < now) {
+      console.error('Google token verification failed: Token expired.');
       return null;
     }
-    
+
+    if (payload.email_verified !== true && payload.email_verified !== 'true') {
+      console.error('Google token verification failed: Google email is not verified.');
+      return null;
+    }
+
     return {
       googleId: payload.sub,
-      email: payload.email,
+      email: normalizeEmail(payload.email),
       name: payload.name,
       picture: payload.picture
     };
@@ -104,7 +328,7 @@ async function verifyGoogleToken(idToken) {
 }
 
 // POST /api/auth/google - Authenticate with Google
-app.post('/api/auth/google', async (req, res) => {
+app.post('/api/auth/google', authLimiter, async (req, res) => {
   try {
     const { idToken } = req.body;
     if (!idToken) {
@@ -117,68 +341,21 @@ app.post('/api/auth/google', async (req, res) => {
     }
 
     const { googleId, email, name, picture } = googleUser;
-
-    if (isMongoConnected) {
-      // Find user by googleId or by email
-      let user = await User.findOne({
-        $or: [{ googleId }, { email }]
-      });
-
-      if (user) {
-        // If found but doesn't have googleId linked yet (e.g. was password registered with same email)
-        if (!user.googleId) {
-          user.googleId = googleId;
-          await user.save();
-        }
-
-        const token = jwt.sign(
-          { id: user._id, phone: user.phone, role: user.role },
-          SECRET_KEY,
-          { expiresIn: '30d' }
-        );
-
-        const userObj = user.toObject();
-        delete userObj.password;
-
-        return res.json({
-          message: 'Google login successful (MongoDB)',
-          token,
-          user: { ...userObj, id: userObj._id }
-        });
-      }
-
-      // User not found in MongoDB -> return info to complete registration on frontend
-      return res.json({
-        isNewUser: true,
-        googleData: { googleId, email, name, picture }
-      });
-    }
-
-    // JSON Fallback mode
-    const users = getJsonUsers();
-    let user = users.find(u => u.googleId === googleId || (u.email && u.email.toLowerCase() === email.toLowerCase()));
+    const user = await findUserByGoogleOrEmail(googleId, email);
 
     if (user) {
       if (!user.googleId) {
         user.googleId = googleId;
-        saveJsonUsers(users);
+        await saveUserRecord(user);
       }
-
-      const token = jwt.sign(
-        { id: user.id, phone: user.phone, role: user.role },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-
-      const { password: _, ...userProfile } = user;
+      const token = signSessionToken(user);
       return res.json({
-        message: 'Google login successful (JSON Fallback)',
+        message: 'Google login successful',
         token,
-        user: userProfile
+        user: sanitizeUser(user)
       });
     }
 
-    // User not found in JSON File -> return info to complete registration on frontend
     return res.json({
       isNewUser: true,
       googleData: { googleId, email, name, picture }
@@ -190,12 +367,23 @@ app.post('/api/auth/google', async (req, res) => {
 });
 
 // POST /api/auth/google/register - Complete Registration with Google Auth
-app.post('/api/auth/google/register', async (req, res) => {
+app.post('/api/auth/google/register', authLimiter, async (req, res) => {
   try {
-    const { idToken, name, phone, role, location, coordinates } = req.body;
+    const { idToken, name, phone, role, location, coordinates, doctorInviteCode } = req.body;
 
     if (!idToken || !name || !phone || !location) {
       return res.status(400).json({ error: 'ID Token, Name, phone, and location are required.' });
+    }
+
+    const cleanPhone = normalizePhone(phone);
+    if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+      return res.status(400).json({ error: 'Please provide a valid 10-digit Indian phone number starting with 6, 7, 8, or 9.' });
+    }
+
+    const selectedRole = role === 'Doctor' ? 'Doctor' : 'ASHA Worker';
+    const inviteErr = validateDoctorInvite(selectedRole, doctorInviteCode);
+    if (inviteErr) {
+      return res.status(403).json({ error: inviteErr });
     }
 
     const googleUser = await verifyGoogleToken(idToken);
@@ -204,115 +392,36 @@ app.post('/api/auth/google/register', async (req, res) => {
     }
 
     const { googleId, email } = googleUser;
-    const cleanPhone = phone.trim().replace(/[\s-]/g, '');
-
-    if (isMongoConnected) {
-      // Check if googleId or email isn't already registered
-      const existingGoogleUser = await User.findOne({
-        $or: [{ googleId }, { email }]
-      });
-      if (existingGoogleUser) {
-        const token = jwt.sign(
-          { id: existingGoogleUser._id, phone: existingGoogleUser.phone, role: existingGoogleUser.role },
-          SECRET_KEY,
-          { expiresIn: '30d' }
-        );
-        const userObj = existingGoogleUser.toObject();
-        delete userObj.password;
-        return res.status(200).json({
-          message: 'Google account already registered. Logged in successfully!',
-          token,
-          user: { ...userObj, id: userObj._id }
-        });
-      }
-
-      // Check if phone number is already registered
-      const existingPhoneUser = await User.findOne({ phone: cleanPhone });
-      if (existingPhoneUser) {
-        return res.status(409).json({ error: 'A user with this phone number is already registered.' });
-      }
-
-      const geoCoord = coordinates 
-        ? [coordinates.longitude || 80.3500, coordinates.latitude || 23.8000]
-        : [80.3500, 23.8000];
-
-      const newUser = new User({
-        name: name.trim(),
-        phone: cleanPhone,
-        googleId,
-        email,
-        role: role || 'ASHA Worker',
-        location,
-        coordinates,
-        geoLocation: {
-          type: 'Point',
-          coordinates: geoCoord
-        }
-      });
-
-      await newUser.save();
-
-      const token = jwt.sign(
-        { id: newUser._id, phone: newUser.phone, role: newUser.role },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-
-      const userObj = newUser.toObject();
-      delete userObj.password;
-
-      return res.status(201).json({
-        message: 'Google user registered in MongoDB',
-        token,
-        user: { ...userObj, id: userObj._id }
-      });
-    }
-
-    // JSON Fallback Mode
-    const users = getJsonUsers();
-    const existingGoogle = users.find(u => u.googleId === googleId || (u.email && u.email.toLowerCase() === email.toLowerCase()));
-    if (existingGoogle) {
-      const token = jwt.sign(
-        { id: existingGoogle.id, phone: existingGoogle.phone, role: existingGoogle.role },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-      const { password: _, ...userProfile } = existingGoogle;
+    const existingGoogleUser = await findUserByGoogleOrEmail(googleId, email);
+    if (existingGoogleUser) {
+      const token = signSessionToken(existingGoogleUser);
       return res.status(200).json({
         message: 'Google account already registered. Logged in successfully!',
         token,
-        user: userProfile
+        user: sanitizeUser(existingGoogleUser)
       });
     }
 
-    if (users.find(u => u.phone === cleanPhone)) {
+    const existingPhoneUser = await findUserByPhone(cleanPhone);
+    if (existingPhoneUser) {
       return res.status(409).json({ error: 'A user with this phone number is already registered.' });
     }
 
-    const newUser = {
-      id: Date.now(),
+    const newUser = await createUserRecord({
       name: name.trim(),
       phone: cleanPhone,
       googleId,
       email,
-      role: role || 'ASHA Worker',
-      location,
+      role: selectedRole,
+      location: location.trim(),
       coordinates
-    };
+    });
 
-    users.push(newUser);
-    saveJsonUsers(users);
-
-    const token = jwt.sign(
-      { id: newUser.id, phone: newUser.phone, role: newUser.role },
-      SECRET_KEY,
-      { expiresIn: '30d' }
-    );
-
+    const token = signSessionToken(newUser);
     return res.status(201).json({
-      message: 'Google user registered (JSON Fallback)',
+      message: 'Google user registered successfully',
       token,
-      user: newUser
+      user: sanitizeUser(newUser)
     });
   } catch (error) {
     console.error('Google Registration Error:', error);
@@ -321,124 +430,61 @@ app.post('/api/auth/google/register', async (req, res) => {
 });
 
 // POST /api/auth/register - Register User
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
-    const { name, phone, password, role, location, coordinates } = req.body;
+    const { name, phone, email, password, role, location, coordinates, doctorInviteCode } = req.body;
 
-    if (!name || !phone || !password || !location) {
-      return res.status(400).json({ error: 'Name, phone, password, and location are required.' });
+    if (!name || !phone || !email || !password || !location) {
+      return res.status(400).json({ error: 'Name, phone, email, password, and location are required.' });
     }
 
-    const cleanPhone = phone.trim().replace(/[\s-]/g, '');
-    const cleanPass = password.trim();
+    const cleanPhone = normalizePhone(phone);
+    const cleanEmail = normalizeEmail(email);
+    const cleanPass = typeof password === 'string' ? password.trim() : '';
 
     if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
       return res.status(400).json({ error: 'Please provide a valid 10-digit Indian phone number starting with 6, 7, 8, or 9.' });
     }
 
-    if (cleanPass.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address for account recovery.' });
     }
 
-    if (isMongoConnected) {
-      const existingUser = await User.findOne({ phone: cleanPhone });
-      if (existingUser) {
-        if (existingUser.password === cleanPass) {
-          const token = jwt.sign(
-            { id: existingUser._id, phone: existingUser.phone, role: existingUser.role },
-            SECRET_KEY,
-            { expiresIn: '30d' }
-          );
-          const userObj = existingUser.toObject();
-          delete userObj.password;
-          return res.status(200).json({
-            message: 'Account already registered. Logged in successfully!',
-            token,
-            user: { ...userObj, id: userObj._id }
-          });
-        }
-        return res.status(409).json({ error: 'A user with this phone number is already registered with a different password.' });
-      }
-
-      const geoCoord = coordinates 
-        ? [coordinates.longitude || 80.3500, coordinates.latitude || 23.8000]
-        : [80.3500, 23.8000];
-
-      const newUser = new User({
-        name: name.trim(),
-        phone: cleanPhone,
-        password: cleanPass,
-        role: role || 'ASHA Worker',
-        location,
-        coordinates,
-        geoLocation: {
-          type: 'Point',
-          coordinates: geoCoord
-        }
-      });
-
-      await newUser.save();
-
-      const token = jwt.sign(
-        { id: newUser._id, phone: newUser.phone, role: newUser.role },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-
-      const userObj = newUser.toObject();
-      delete userObj.password;
-
-      return res.status(201).json({
-        message: 'User registered in MongoDB',
-        token,
-        user: { ...userObj, id: userObj._id }
-      });
+    const passwordErr = validatePasswordStrength(cleanPass);
+    if (passwordErr) {
+      return res.status(400).json({ error: passwordErr });
     }
 
-    // JSON Fallback
-    const users = getJsonUsers();
-    const existingUser = users.find(u => u.phone === cleanPhone);
-    if (existingUser) {
-      if (existingUser.password === cleanPass) {
-        const token = jwt.sign(
-          { id: existingUser.id, phone: existingUser.phone, role: existingUser.role },
-          SECRET_KEY,
-          { expiresIn: '30d' }
-        );
-        const { password: _, ...userProfile } = existingUser;
-        return res.status(200).json({
-          message: 'Account already registered. Logged in successfully!',
-          token,
-          user: userProfile
-        });
-      }
-      return res.status(409).json({ error: 'A user with this phone number is already registered with a different password.' });
+    const selectedRole = role === 'Doctor' ? 'Doctor' : 'ASHA Worker';
+    const inviteErr = validateDoctorInvite(selectedRole, doctorInviteCode);
+    if (inviteErr) {
+      return res.status(403).json({ error: inviteErr });
     }
 
-    const newUser = {
-      id: Date.now(),
+    if (await findUserByPhone(cleanPhone)) {
+      return res.status(409).json({ error: 'An account with this phone number is already registered. Please sign in.' });
+    }
+
+    if (await findUserByEmail(cleanEmail)) {
+      return res.status(409).json({ error: 'An account with this email address is already registered. Please sign in.' });
+    }
+
+    const passwordHash = await bcrypt.hash(cleanPass, BCRYPT_ROUNDS);
+    const newUser = await createUserRecord({
       name: name.trim(),
       phone: cleanPhone,
-      password: cleanPass,
-      role: role || 'ASHA Worker',
-      location,
+      email: cleanEmail,
+      password: passwordHash,
+      role: selectedRole,
+      location: location.trim(),
       coordinates
-    };
+    });
 
-    users.push(newUser);
-    saveJsonUsers(users);
-
-    const token = jwt.sign(
-      { id: newUser.id, phone: newUser.phone, role: newUser.role },
-      SECRET_KEY,
-      { expiresIn: '30d' }
-    );
-
-    const { password: _, ...userProfile } = newUser;
+    const token = signSessionToken(newUser);
     return res.status(201).json({
-      message: 'User registered (File Fallback)',
+      message: 'Account registered successfully!',
       token,
-      user: userProfile
+      user: sanitizeUser(newUser)
     });
   } catch (error) {
     console.error('Registration Error:', error);
@@ -447,7 +493,7 @@ app.post('/api/auth/register', async (req, res) => {
 });
 
 // POST /api/auth/login - Login User
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
     const { phone, password } = req.body;
 
@@ -455,61 +501,225 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Phone number and password are required.' });
     }
 
-    const cleanPhone = phone.trim().replace(/[\s-]/g, '');
-    const cleanPass = password.trim();
+    const cleanPhone = normalizePhone(phone);
+    const cleanPass = typeof password === 'string' ? password.trim() : '';
 
-    if (isMongoConnected) {
-      const userByPhone = await User.findOne({ phone: cleanPhone });
-      if (!userByPhone) {
-        return res.status(404).json({ error: 'This mobile number is not registered. Please register first.' });
-      }
+    const userByPhone = await findUserByPhone(cleanPhone, true);
+    if (!userByPhone) {
+      await bcrypt.compare(cleanPass, DUMMY_BCRYPT_HASH);
+      return res.status(401).json({ error: 'Invalid phone number or password.' });
+    }
 
-      if (userByPhone.password !== cleanPass) {
-        return res.status(401).json({ error: 'Incorrect password. Please try again.' });
-      }
-
-      const token = jwt.sign(
-        { id: userByPhone._id, phone: userByPhone.phone, role: userByPhone.role },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-
-      const userObj = userByPhone.toObject();
-      delete userObj.password;
-
-      return res.json({
-        message: 'Login successful (MongoDB)',
-        token,
-        user: { ...userObj, id: userObj._id }
+    if (userByPhone.lockUntil && new Date(userByPhone.lockUntil).getTime() > Date.now()) {
+      const minutesLeft = Math.ceil((new Date(userByPhone.lockUntil).getTime() - Date.now()) / 60000);
+      return res.status(429).json({
+        error: `Account temporarily locked due to multiple failed attempts. Try again in ${minutesLeft} minute(s) or reset your password.`
       });
     }
 
-    // JSON Fallback
-    const users = getJsonUsers();
-    const userByPhone = users.find(u => u.phone === cleanPhone);
-    if (!userByPhone) {
-      return res.status(404).json({ error: 'This mobile number is not registered. Please register first.' });
+    const storedHash = typeof userByPhone.password === 'string' ? userByPhone.password : '';
+    const isPasswordValid = storedHash.startsWith('$2')
+      ? await bcrypt.compare(cleanPass, storedHash)
+      : false;
+
+    if (!isPasswordValid) {
+      const nextAttempts = (userByPhone.failedLoginAttempts || 0) + 1;
+      userByPhone.failedLoginAttempts = nextAttempts;
+      if (nextAttempts >= MAX_FAILED_LOGINS) {
+        userByPhone.lockUntil = new Date(Date.now() + LOCKOUT_MS);
+      }
+      await saveUserRecord(userByPhone);
+      return res.status(401).json({ error: 'Invalid phone number or password.' });
     }
 
-    if (userByPhone.password !== cleanPass) {
-      return res.status(401).json({ error: 'Incorrect password. Please try again.' });
+    if (userByPhone.failedLoginAttempts || userByPhone.lockUntil) {
+      userByPhone.failedLoginAttempts = 0;
+      userByPhone.lockUntil = null;
+      await saveUserRecord(userByPhone);
     }
 
-    const token = jwt.sign(
-      { id: userByPhone.id, phone: userByPhone.phone, role: userByPhone.role },
-      SECRET_KEY,
-      { expiresIn: '30d' }
-    );
-
-    const { password: _, ...userProfile } = userByPhone;
+    const token = signSessionToken(userByPhone);
     return res.json({
       message: 'Login successful',
       token,
-      user: userProfile
+      user: sanitizeUser(userByPhone)
     });
   } catch (error) {
     console.error('Login Error:', error);
     res.status(500).json({ error: 'Server login error' });
+  }
+});
+
+// POST /api/auth/forgot-password - Request Email OTP for Password Reset
+app.post('/api/auth/forgot-password', otpRequestLimiter, async (req, res) => {
+  const genericResponse = {
+    message: 'If an account with that email exists, a 6-digit verification OTP has been sent.'
+  };
+
+  try {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    const user = await findUserByEmail(cleanEmail, true);
+    if (!user) {
+      return res.status(200).json(genericResponse);
+    }
+
+    if (user.resetOtpRequestedAt) {
+      const elapsed = Date.now() - new Date(user.resetOtpRequestedAt).getTime();
+      if (elapsed < OTP_COOLDOWN_MS) {
+        const waitSeconds = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+        return res.status(429).json({
+          error: `Please wait ${waitSeconds} second(s) before requesting another OTP.`
+        });
+      }
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    user.resetOtpHash = hashOtpOrJti(otp);
+    user.resetOtpExpires = new Date(Date.now() + OTP_EXPIRY_MS);
+    user.resetOtpAttempts = 0;
+    user.resetOtpRequestedAt = new Date();
+    await saveUserRecord(user);
+
+    await sendPasswordResetOtpEmail({
+      to: user.email,
+      name: user.name,
+      otp,
+      expiresMinutes: 10
+    });
+
+    return res.status(200).json(genericResponse);
+  } catch (error) {
+    console.error('Forgot Password Error:', error);
+    return res.status(500).json({ error: 'Unable to send verification email right now. Please try again later.' });
+  }
+});
+
+// POST /api/auth/verify-reset-otp - Verify Email OTP & Issue Single-Use Reset Token
+app.post('/api/auth/verify-reset-otp', otpVerifyLimiter, async (req, res) => {
+  try {
+    const cleanEmail = normalizeEmail(req.body?.email);
+    const cleanOtp = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
+
+    if (!isValidEmail(cleanEmail) || !/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Please provide a valid email and 6-digit OTP.' });
+    }
+
+    const user = await findUserByEmail(cleanEmail, true);
+    if (!user || !user.resetOtpHash || !user.resetOtpExpires) {
+      return res.status(400).json({ error: 'Invalid or expired OTP.' });
+    }
+
+    if (new Date(user.resetOtpExpires).getTime() < Date.now()) {
+      user.resetOtpHash = null;
+      user.resetOtpExpires = null;
+      user.resetOtpAttempts = 0;
+      await saveUserRecord(user);
+      return res.status(400).json({ error: 'OTP has expired. Please request a new one.' });
+    }
+
+    if ((user.resetOtpAttempts || 0) >= MAX_OTP_ATTEMPTS) {
+      user.resetOtpHash = null;
+      user.resetOtpExpires = null;
+      await saveUserRecord(user);
+      return res.status(429).json({ error: 'Too many invalid OTP attempts. Please request a new OTP.' });
+    }
+
+    const candidateHash = hashOtpOrJti(cleanOtp);
+    if (!timingSafeEqualHex(candidateHash, user.resetOtpHash)) {
+      user.resetOtpAttempts = (user.resetOtpAttempts || 0) + 1;
+      if (user.resetOtpAttempts >= MAX_OTP_ATTEMPTS) {
+        user.resetOtpHash = null;
+        user.resetOtpExpires = null;
+      }
+      await saveUserRecord(user);
+      return res.status(400).json({ error: 'Invalid or expired OTP.' });
+    }
+
+    const jti = crypto.randomBytes(24).toString('hex');
+    user.resetOtpHash = hashOtpOrJti(jti);
+    user.resetOtpExpires = new Date(Date.now() + OTP_EXPIRY_MS);
+    user.resetOtpAttempts = 0;
+    await saveUserRecord(user);
+
+    const userId = (user._id || user.id).toString();
+    const resetToken = jwt.sign(
+      { id: userId, email: user.email, jti, purpose: 'password_reset' },
+      SECRET_KEY,
+      { expiresIn: '10m' }
+    );
+
+    return res.json({
+      message: 'OTP verified successfully. You may now set a new password.',
+      resetToken
+    });
+  } catch (error) {
+    console.error('Verify OTP Error:', error);
+    return res.status(500).json({ error: 'Failed to verify OTP.' });
+  }
+});
+
+// POST /api/auth/reset-password - Set New Password Using Verified Reset Token
+app.post('/api/auth/reset-password', otpVerifyLimiter, async (req, res) => {
+  try {
+    const { resetToken, newPassword } = req.body;
+    const cleanPass = typeof newPassword === 'string' ? newPassword.trim() : '';
+
+    if (!resetToken) {
+      return res.status(400).json({ error: 'Reset verification token is required.' });
+    }
+
+    const passwordErr = validatePasswordStrength(cleanPass);
+    if (passwordErr) {
+      return res.status(400).json({ error: passwordErr });
+    }
+
+    let payload;
+    try {
+      payload = jwt.verify(resetToken, SECRET_KEY);
+    } catch (err) {
+      return res.status(401).json({ error: 'Reset session expired or invalid. Please request a new OTP.' });
+    }
+
+    if (payload.purpose !== 'password_reset' || !payload.id || !payload.jti) {
+      return res.status(401).json({ error: 'Invalid password reset token.' });
+    }
+
+    const user = await findUserById(payload.id, true);
+    if (!user || !user.resetOtpHash || !user.resetOtpExpires || new Date(user.resetOtpExpires).getTime() < Date.now()) {
+      return res.status(401).json({ error: 'Reset session expired or already used. Please request a new OTP.' });
+    }
+
+    const expectedJtiHash = hashOtpOrJti(payload.jti);
+    if (!timingSafeEqualHex(expectedJtiHash, user.resetOtpHash)) {
+      return res.status(401).json({ error: 'Reset token has already been used or is invalid.' });
+    }
+
+    if (typeof user.password === 'string' && user.password.startsWith('$2')) {
+      const isSamePassword = await bcrypt.compare(cleanPass, user.password);
+      if (isSamePassword) {
+        return res.status(400).json({ error: 'New password must be different from your current password.' });
+      }
+    }
+
+    user.password = await bcrypt.hash(cleanPass, BCRYPT_ROUNDS);
+    user.passwordChangedAt = new Date();
+    user.resetOtpHash = null;
+    user.resetOtpExpires = null;
+    user.resetOtpAttempts = 0;
+    user.failedLoginAttempts = 0;
+    user.lockUntil = null;
+    await saveUserRecord(user);
+
+    return res.json({
+      message: 'Password has been reset successfully. You can now sign in with your new password.'
+    });
+  } catch (error) {
+    console.error('Reset Password Error:', error);
+    return res.status(500).json({ error: 'Failed to reset password.' });
   }
 });
 
@@ -536,11 +746,31 @@ function saveJsonData(filePath, data) {
   }
 }
 
-// GET /api/patients - Fetch Patients
-app.get('/api/patients', async (req, res) => {
+function isSupervisorOrDoctor(role) {
+  return role === 'Doctor' || role === 'ANM Supervisor';
+}
+
+function formatTriageDate(dateVal) {
+  return new Date(dateVal || Date.now()).toLocaleString('en-IN', {
+    day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true,
+    timeZone: 'Asia/Kolkata'
+  });
+}
+
+// GET /api/patients - Fetch Patients (Doctor sees all, ASHA sees own registered patients)
+app.get('/api/patients', requireAuth, async (req, res) => {
   try {
+    const canViewAll = isSupervisorOrDoctor(req.user.role);
     if (isMongoConnected) {
-      const patients = await Patient.find().sort({ createdAt: -1 });
+      let query = {};
+      if (!canViewAll) {
+        if (!mongoose.Types.ObjectId.isValid(req.user.id)) {
+          return res.json([]);
+        }
+        query = { createdBy: req.user.id };
+      }
+      const patients = await Patient.find(query).sort({ createdAt: -1 });
       const formatted = patients.map(p => {
         const obj = p.toObject();
         return { ...obj, id: obj._id.toString() };
@@ -548,7 +778,10 @@ app.get('/api/patients', async (req, res) => {
       return res.json(formatted);
     }
     const patients = getJsonData(PATIENTS_FILE);
-    return res.json(patients);
+    const filtered = canViewAll
+      ? patients
+      : patients.filter(p => String(p.createdBy) === String(req.user.id));
+    return res.json(filtered);
   } catch (error) {
     console.error('Fetch Patients Error:', error);
     res.status(500).json({ error: 'Failed to fetch patients' });
@@ -556,22 +789,23 @@ app.get('/api/patients', async (req, res) => {
 });
 
 // POST /api/patients - Create Patient
-app.post('/api/patients', async (req, res) => {
+app.post('/api/patients', requireAuth, async (req, res) => {
   try {
-    const { name, age, gender, village, phone, notes, createdBy } = req.body;
+    const { name, age, gender, village, phone, notes } = req.body;
+    const createdBy = req.user.id;
     if (!name || !age || !gender || !village) {
       return res.status(400).json({ error: 'Name, age, gender, and village are required.' });
     }
 
     if (isMongoConnected) {
       const newPatient = new Patient({
-        name,
+        name: String(name).trim(),
         age: Number(age),
         gender,
-        village,
+        village: String(village).trim(),
         phone: phone || '',
         notes: notes || '',
-        createdBy: createdBy || null
+        createdBy: mongoose.Types.ObjectId.isValid(createdBy) ? createdBy : null
       });
       await newPatient.save();
       const obj = newPatient.toObject();
@@ -581,12 +815,13 @@ app.post('/api/patients', async (req, res) => {
     const patients = getJsonData(PATIENTS_FILE);
     const newPatient = {
       id: Date.now().toString(),
-      name,
+      name: String(name).trim(),
       age: Number(age),
       gender,
-      village,
+      village: String(village).trim(),
       phone: phone || '',
       notes: notes || '',
+      createdBy: createdBy || null,
       createdAt: new Date().toISOString()
     };
     patients.unshift(newPatient);
@@ -598,27 +833,41 @@ app.post('/api/patients', async (req, res) => {
   }
 });
 
-// GET /api/triage - Fetch Triage History
-app.get('/api/triage', async (req, res) => {
+// GET /api/triage - Fetch Triage History (Doctor sees all, ASHA sees own triages)
+app.get('/api/triage', requireAuth, async (req, res) => {
   try {
+    const canViewAll = isSupervisorOrDoctor(req.user.role);
     if (isMongoConnected) {
-      const records = await Triage.find().sort({ createdAt: -1 });
+      let query = {};
+      if (!canViewAll) {
+        const orClauses = [];
+        if (mongoose.Types.ObjectId.isValid(req.user.id)) {
+          orClauses.push({ ashaId: req.user.id });
+        }
+        if (req.user.name) {
+          orClauses.push({ ashaName: req.user.name });
+        }
+        query = orClauses.length > 0 ? { $or: orClauses } : { _id: null };
+      }
+      const records = await Triage.find(query).sort({ createdAt: -1 });
       const formatted = records.map(r => {
         const obj = r.toObject();
         return {
           ...obj,
           id: obj._id.toString(),
-          date: obj.createdAt ? new Date(obj.createdAt).toLocaleString('en-IN', {
-            day: '2-digit', month: 'short', year: 'numeric',
-            hour: '2-digit', minute: '2-digit', hour12: true,
-            timeZone: 'Asia/Kolkata'
-          }) : (obj.date || new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))
+          date: obj.createdAt ? formatTriageDate(obj.createdAt) : (obj.date || formatTriageDate())
         };
       });
       return res.json(formatted);
     }
     const records = getJsonData(TRIAGE_FILE);
-    return res.json(records);
+    const filtered = canViewAll
+      ? records
+      : records.filter(r =>
+          (r.ashaId && String(r.ashaId) === String(req.user.id)) ||
+          (r.ashaName && r.ashaName === req.user.name)
+        );
+    return res.json(filtered);
   } catch (error) {
     console.error('Fetch Triage Error:', error);
     res.status(500).json({ error: 'Failed to fetch triage records' });
@@ -626,33 +875,38 @@ app.get('/api/triage', async (req, res) => {
 });
 
 // POST /api/triage - Create Triage Record
-app.post('/api/triage', async (req, res) => {
+app.post('/api/triage', requireAuth, async (req, res) => {
   try {
     const {
-      patientName, patientAge, patientGender, village, ashaName, urgency,
-      symptoms, vitals, advice, transcript, translation, audioUrl,
-      txHash, blockNumber, dataHash, coordinates,
-      doctorVerificationStatus, verifiedBy, doctorUrgency, doctorSymptoms, doctorMessage,
+      patientId, patientName, patientAge, patientGender, patientDetails, village, urgency,
+      language, symptoms, vitals, advice, transcript, translation, audioUrl,
+      txHash, blockNumber, dataHash, anchoredAt, coordinates,
+      doctorUrgency, doctorSymptoms, doctorMessage,
       date
     } = req.body;
+    const ashaName = req.user.name || req.body.ashaName;
+    const isDoctorUser = isSupervisorOrDoctor(req.user.role);
+    const safeVerificationStatus = isDoctorUser && req.body.doctorVerificationStatus ? req.body.doctorVerificationStatus : 'pending';
+    const safeVerifiedBy = isDoctorUser && req.body.verifiedBy ? req.user.name : null;
 
     if (!patientName || !ashaName || !urgency) {
       return res.status(400).json({ error: 'Patient name, ASHA name, and urgency are required.' });
     }
 
-    const currentFormattedDate = date || new Date().toLocaleString('en-IN', {
-      day: '2-digit', month: 'short', year: 'numeric',
-      hour: '2-digit', minute: '2-digit', hour12: true,
-      timeZone: 'Asia/Kolkata'
-    });
+    const currentFormattedDate = date || formatTriageDate();
+    const resolvedDetails = patientDetails || (patientAge && patientGender ? `${patientAge} years · ${patientGender}` : '');
 
     if (isMongoConnected) {
       const newTriage = new Triage({
+        patientId: patientId || '',
         patientName,
-        patientAge,
-        patientGender,
+        patientAge: patientAge !== undefined && patientAge !== '' ? Number(patientAge) : undefined,
+        patientGender: patientGender || undefined,
+        patientDetails: resolvedDetails,
         village,
+        ashaId: mongoose.Types.ObjectId.isValid(req.user.id) ? req.user.id : undefined,
         ashaName,
+        language: language || '',
         urgency,
         symptoms: symptoms || [],
         vitals: vitals || {},
@@ -663,13 +917,15 @@ app.post('/api/triage', async (req, res) => {
         txHash: txHash || '',
         blockNumber: blockNumber || null,
         dataHash: dataHash || '',
+        anchoredAt: anchoredAt ? new Date(anchoredAt) : new Date(),
         coordinates: coordinates || null,
-        doctorVerificationStatus: doctorVerificationStatus || 'pending',
-        verifiedBy: verifiedBy || null,
-        verifiedAt: verifiedBy ? new Date() : null,
+        doctorVerificationStatus: safeVerificationStatus,
+        verifiedById: safeVerifiedBy && mongoose.Types.ObjectId.isValid(req.user.id) ? req.user.id : undefined,
+        verifiedBy: safeVerifiedBy,
+        verifiedAt: safeVerifiedBy ? new Date() : null,
         doctorUrgency: doctorUrgency || urgency,
         doctorSymptoms: doctorSymptoms || symptoms || [],
-        doctorMessage: doctorMessage || ''
+        doctorMessage: isDoctorUser ? (doctorMessage || '') : ''
       });
       await newTriage.save();
       const obj = newTriage.toObject();
@@ -683,17 +939,29 @@ app.post('/api/triage', async (req, res) => {
     const records = getJsonData(TRIAGE_FILE);
     const newRecord = {
       id: 'triage-' + Date.now(),
-      patientName, patientAge, patientGender, village, ashaName, urgency,
+      patientId: patientId || '',
+      patientName,
+      patientAge,
+      patientGender,
+      patientDetails: resolvedDetails,
+      village,
+      ashaId: req.user.id,
+      ashaName,
+      language: language || '',
+      urgency,
       symptoms: symptoms || [], vitals: vitals || {}, advice: advice || '',
       transcript: transcript || '', translation: translation || '',
       audioUrl: audioUrl || '', txHash: txHash || '', blockNumber: blockNumber || null,
-      dataHash: dataHash || '', coordinates: coordinates || null,
-      doctorVerificationStatus: doctorVerificationStatus || 'pending',
-      verifiedBy: verifiedBy || null,
-      verifiedAt: verifiedBy ? new Date().toISOString() : null,
+      dataHash: dataHash || '',
+      anchoredAt: anchoredAt || new Date().toISOString(),
+      coordinates: coordinates || null,
+      doctorVerificationStatus: safeVerificationStatus,
+      verifiedById: safeVerifiedBy ? req.user.id : null,
+      verifiedBy: safeVerifiedBy,
+      verifiedAt: safeVerifiedBy ? new Date().toISOString() : null,
       doctorUrgency: doctorUrgency || urgency,
       doctorSymptoms: doctorSymptoms || symptoms || [],
-      doctorMessage: doctorMessage || '',
+      doctorMessage: isDoctorUser ? (doctorMessage || '') : '',
       date: currentFormattedDate
     };
     records.unshift(newRecord);
@@ -707,22 +975,27 @@ app.post('/api/triage', async (req, res) => {
 });
 
 // PUT /api/triage/:id/verify - Doctor Triage Verification & Message Route
-app.put('/api/triage/:id/verify', async (req, res) => {
+app.put('/api/triage/:id/verify', requireAuth, requireRole('Doctor', 'ANM Supervisor'), async (req, res) => {
   try {
     const { id } = req.params;
-    const { verifiedBy, doctorUrgency, doctorSymptoms, doctorMessage } = req.body;
+    const { doctorUrgency, doctorSymptoms, doctorMessage } = req.body;
+    const verifiedBy = req.user.name || req.body.verifiedBy;
 
     if (!verifiedBy) {
       return res.status(400).json({ error: 'Doctor name (verifiedBy) is required.' });
     }
 
     if (isMongoConnected) {
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(404).json({ error: 'Triage record not found' });
+      }
       const triage = await Triage.findById(id);
       if (!triage) {
         return res.status(404).json({ error: 'Triage record not found' });
       }
 
       triage.doctorVerificationStatus = 'verified';
+      triage.verifiedById = mongoose.Types.ObjectId.isValid(req.user.id) ? req.user.id : undefined;
       triage.verifiedBy = verifiedBy;
       triage.verifiedAt = new Date();
       if (doctorUrgency) triage.doctorUrgency = doctorUrgency;
@@ -734,7 +1007,7 @@ app.put('/api/triage/:id/verify', async (req, res) => {
       return res.json({
         ...obj,
         id: obj._id.toString(),
-        date: new Date(obj.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
+        date: obj.createdAt ? formatTriageDate(obj.createdAt) : formatTriageDate()
       });
     }
 
@@ -748,6 +1021,7 @@ app.put('/api/triage/:id/verify', async (req, res) => {
     records[index] = {
       ...records[index],
       doctorVerificationStatus: 'verified',
+      verifiedById: req.user.id,
       verifiedBy,
       verifiedAt: new Date().toISOString(),
       doctorUrgency: doctorUrgency || records[index].doctorUrgency || records[index].urgency,
@@ -764,7 +1038,7 @@ app.put('/api/triage/:id/verify', async (req, res) => {
 });
 
 // POST /api/speech-to-text - Sarvam AI Speech-to-Text Proxy
-app.post('/api/speech-to-text', async (req, res) => {
+app.post('/api/speech-to-text', requireAuth, async (req, res) => {
   try {
     const { audio, languageCode } = req.body;
     const apiKey = process.env.SARVAM_API_KEY;
@@ -847,7 +1121,7 @@ app.post('/api/speech-to-text', async (req, res) => {
 });
 
 // POST /api/translate - Sarvam AI Translation Proxy (Hindi/Marathi -> English)
-app.post('/api/translate', async (req, res) => {
+app.post('/api/translate', requireAuth, async (req, res) => {
   try {
     const { text, sourceLanguageCode } = req.body;
     const apiKey = process.env.SARVAM_API_KEY;
@@ -900,7 +1174,7 @@ app.post('/api/translate', async (req, res) => {
 });
 
 // POST /api/analyze-triage - OpenRouter LLM Voice Triage Engine
-app.post('/api/analyze-triage', async (req, res) => {
+app.post('/api/analyze-triage', requireAuth, async (req, res) => {
   try {
     const { text, language } = req.body;
     if (!text) {
@@ -927,7 +1201,10 @@ app.get('/api/health', (req, res) => {
 const frontendBuildPath = path.join(__dirname, '../frontend/dist');
 if (fs.existsSync(frontendBuildPath)) {
   app.use(express.static(frontendBuildPath));
-  app.get('*', (req, res) => {
+  app.get('/{*splat}', (req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ error: 'API endpoint not found' });
+    }
     res.sendFile(path.join(frontendBuildPath, 'index.html'));
   });
 } else {

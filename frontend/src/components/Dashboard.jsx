@@ -108,7 +108,7 @@ export default function Dashboard({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {triageHistory.filter(item => (item.doctorVerificationStatus === 'verified' || item.doctorVerificationStatus === 'modified') && item.doctorMessage).slice(0, 2).map(item => (
               <div 
-                key={item.id}
+                key={item.id || item._id}
                 onClick={() => setSelectedHistoryItem(item)}
                 className="bg-white border border-emerald-200 rounded-2xl p-4 cursor-pointer hover:border-emerald-400 transition-all shadow-sm space-y-2"
               >
@@ -150,7 +150,7 @@ export default function Dashboard({
 
               return (
                 <div 
-                  key={item.id}
+                  key={item.id || item._id}
                   onClick={() => setSelectedHistoryItem(item)}
                   className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between hover:border-[#E07A5F] cursor-pointer transition-all shadow-sm group gap-3"
                 >

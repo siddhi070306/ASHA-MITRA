@@ -13,9 +13,9 @@ export default function Patients({
 
   // Filter patients by search term
   const filteredPatients = patients.filter(p => 
-    p.name.toLowerCase().includes(patientSearch.toLowerCase()) ||
-    p.village.toLowerCase().includes(patientSearch.toLowerCase()) ||
-    p.phone.includes(patientSearch)
+    (p.name || '').toLowerCase().includes(patientSearch.toLowerCase()) ||
+    (p.village || '').toLowerCase().includes(patientSearch.toLowerCase()) ||
+    (p.phone || '').includes(patientSearch)
   );
 
   return (
@@ -69,7 +69,7 @@ export default function Patients({
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredPatients.map(patient => (
-            <div key={patient.id} className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-soft flex flex-col justify-between hover:border-slate-300 transition-all">
+            <div key={patient.id || patient._id} className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-soft flex flex-col justify-between hover:border-slate-300 transition-all">
               <div>
                 <div className="flex justify-between items-start gap-3">
                   <div>

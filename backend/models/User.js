@@ -14,7 +14,8 @@ const userSchema = new mongoose.Schema({
   },
   password: {
     type: String,
-    required: false
+    required: false,
+    select: false
   },
   googleId: {
     type: String,
@@ -26,7 +27,40 @@ const userSchema = new mongoose.Schema({
     type: String,
     unique: true,
     sparse: true,
-    trim: true
+    trim: true,
+    lowercase: true
+  },
+  failedLoginAttempts: {
+    type: Number,
+    default: 0
+  },
+  lockUntil: {
+    type: Date,
+    default: null
+  },
+  passwordChangedAt: {
+    type: Date,
+    default: null
+  },
+  resetOtpHash: {
+    type: String,
+    select: false,
+    default: null
+  },
+  resetOtpExpires: {
+    type: Date,
+    select: false,
+    default: null
+  },
+  resetOtpAttempts: {
+    type: Number,
+    select: false,
+    default: 0
+  },
+  resetOtpRequestedAt: {
+    type: Date,
+    select: false,
+    default: null
   },
   role: {
     type: String,
