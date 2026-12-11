@@ -111,17 +111,46 @@ const otpVerifyLimiter = rateLimit({
 });
 
 let isMongoConnected = false;
+let mongoConnectPromise = null;
 
-// Connect to MongoDB
-mongoose.connect(MONGODB_URI, {
-  serverSelectionTimeoutMS: 3000
-}).then(() => {
-  isMongoConnected = true;
-  const maskedUri = MONGODB_URI.replace(/\/\/(.*):(.*)@/, '//***:***@');
-  console.log('✅ Connected to MongoDB database:', maskedUri);
-}).catch(err => {
-  isMongoConnected = false;
-  console.warn('⚠️ MongoDB connection not active, operating with local JSON storage fallback.');
+async function connectToDatabase() {
+  if (mongoose.connection.readyState === 1) {
+    isMongoConnected = true;
+    return true;
+  }
+
+  if (process.env.VERCEL && !process.env.MONGODB_URI) {
+    isMongoConnected = false;
+    return false;
+  }
+
+  if (!mongoConnectPromise) {
+    mongoConnectPromise = mongoose.connect(MONGODB_URI, {
+      serverSelectionTimeoutMS: 3000
+    }).then(() => {
+      isMongoConnected = true;
+      const maskedUri = MONGODB_URI.replace(/\/\/(.*):(.*)@/, '//***:***@');
+      console.log('✅ Connected to MongoDB database:', maskedUri);
+      return true;
+    }).catch(err => {
+      isMongoConnected = false;
+      mongoConnectPromise = null;
+      console.warn('⚠️ MongoDB connection not active, operating with local JSON storage fallback:', err.message);
+      return false;
+    });
+  }
+
+  return mongoConnectPromise;
+}
+
+// Kick off initial connection on startup
+connectToDatabase();
+
+// Ensure MongoDB connection finishes on serverless cold starts before running API handlers
+app.use('/api', async (req, res, next) => {
+  if (req.method === 'OPTIONS') return next();
+  await connectToDatabase();
+  next();
 });
 
 // JSON File Fallback Helpers
