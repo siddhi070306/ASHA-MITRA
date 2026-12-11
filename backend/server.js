@@ -33,30 +33,55 @@ const DUMMY_BCRYPT_HASH = '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7e1k1nJ5R6O7q9P6jM7J5J5J
 app.set('trust proxy', 1);
 app.use(helmet({
   contentSecurityPolicy: false,
-  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' }
+  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+  crossOriginResourcePolicy: { policy: 'cross-origin' }
 }));
 
-const allowedOrigins = (process.env.ALLOWED_ORIGIN || '')
-  .split(',')
-  .map(o => o.trim())
+const normalizeOrigin = (origin) => (typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : '');
+
+const envAllowedOrigins = [
+  ...(process.env.ALLOWED_ORIGIN || '').split(','),
+  process.env.FRONTEND_URL || '',
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : ''
+]
+  .map(normalizeOrigin)
   .filter(Boolean);
 
-app.use(cors({
+const defaultAllowedOrigins = [
+  'https://asha-mitra.vercel.app',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000'
+];
+
+const allowedOriginSet = new Set([...defaultAllowedOrigins, ...envAllowedOrigins]);
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  const cleanOrigin = normalizeOrigin(origin);
+  if (allowedOriginSet.has(cleanOrigin)) return true;
+  if (/^https:\/\/asha-mitra(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(cleanOrigin)) {
+    return true;
+  }
+  return false;
+}
+
+const corsOptions = {
   origin(origin, callback) {
-    if (!origin) return callback(null, true);
-    if (allowedOrigins.length > 0) {
-      return allowedOrigins.includes(origin)
-        ? callback(null, true)
-        : callback(new Error('Not allowed by CORS'));
-    }
-    const devOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://127.0.0.1:3000'];
-    if (devOrigins.includes(origin) || (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`)) {
+    if (isOriginAllowed(origin)) {
       return callback(null, true);
     }
-    return callback(new Error('Not allowed by CORS'));
+    return callback(null, false);
   },
-  credentials: true
-}));
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+};
+
+app.use(cors(corsOptions));
 
 app.use('/api/speech-to-text', express.json({ limit: '15mb' }));
 app.use(express.json({ limit: '2mb' }));
