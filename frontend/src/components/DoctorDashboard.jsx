@@ -1,11 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Stethoscope, AlertCircle, ShieldCheck, Clock, MapPin, Search, X, 
   CheckCircle2, MessageSquare, ExternalLink, Sparkles, Filter, User, Send, Edit3,
-  Users, Phone, Calendar, ChevronRight, Activity, FileText
+  Users, Phone, Calendar, ChevronRight, Activity, FileText, Link2, Copy, Check
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { formatDateTime } from '../utils/dateUtils';
+import { authFetch } from '../utils/authFetch';
 
 export default function DoctorDashboard({
   user,
@@ -32,6 +33,49 @@ export default function DoctorDashboard({
   const [docSymptomsText, setDocSymptomsText] = useState('');
   const [docMessage, setDocMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Area Connector & Connected ASHAs state
+  const [connectedAshas, setConnectedAshas] = useState([]);
+  const [showAshasList, setShowAshasList] = useState(false);
+  const [copiedField, setCopiedField] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const fetchConnectedAshas = async () => {
+      try {
+        const res = await authFetch('/api/doctor/connected-ashas');
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        if (active && Array.isArray(data.ashas)) {
+          setConnectedAshas(data.ashas);
+        }
+      } catch {
+        // ignore network errors
+      }
+    };
+    if (user?.id) {
+      fetchConnectedAshas();
+    }
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const connectorCode = user?.areaCode || '';
+  const connectorLink = connectorCode && typeof window !== 'undefined'
+    ? `${window.location.origin}/?connector=${encodeURIComponent(connectorCode)}`
+    : '';
+
+  const handleCopyText = async (value, field) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(''), 2000);
+    } catch {
+      // ignore clipboard permissions issues
+    }
+  };
 
   // Extract unique villages
   const villages = ['All', ...new Set(triageHistory.map(item => item.village).filter(Boolean))];
@@ -131,7 +175,7 @@ export default function DoctorDashboard({
             {t('namaste')}, {user?.name || 'Doctor'} 👋
           </h1>
           <p className="text-xs md:text-sm text-slate-300 font-medium">
-            Review AI voice symptom extractions, verify triage urgency, and access complete registered patient records across ASHA sectors.
+            Review AI voice symptom extractions, verify triage urgency, and manage patient records from ASHAs connected to your area ({user?.location || 'Your Sector'}).
           </p>
         </div>
 
@@ -146,6 +190,94 @@ export default function DoctorDashboard({
           </div>
         </div>
       </div>
+
+      {/* Area Connector & Connected ASHAs Card */}
+      {connectorCode && (
+        <div className="bg-white border border-slate-200 rounded-3xl p-4 md:p-5 shadow-soft space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-orange-50 text-[#E07A5F] flex items-center justify-center shrink-0">
+                <Link2 className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="text-[10px] font-black uppercase tracking-wider text-[#E07A5F]">
+                  Your Area ASHA Connector
+                </div>
+                <p className="text-xs text-slate-600 font-medium mt-0.5">
+                  Share this code or invite link with ASHA workers in <span className="font-bold text-[#0A2540]">{user?.location || 'your region'}</span> so only their patients route to your portal.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleCopyText(connectorCode, 'code')}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[#0A2540] text-xs font-mono font-extrabold flex items-center gap-2 cursor-pointer transition-colors"
+                title="Copy Connector Code"
+              >
+                <span>{connectorCode}</span>
+                {copiedField === 'code' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                )}
+              </button>
+
+              {connectorLink && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyText(connectorLink, 'link')}
+                  className="px-3.5 py-2 rounded-xl bg-[#0A2540] hover:bg-[#123152] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  {copiedField === 'link' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      Invite Link Copied
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="w-3.5 h-3.5 text-[#E07A5F]" />
+                      Copy ASHA Invite Link
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowAshasList(prev => !prev)}
+                className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Users className="w-3.5 h-3.5" />
+                {connectedAshas.length} Connected ASHA{connectedAshas.length === 1 ? '' : 's'}
+              </button>
+            </div>
+          </div>
+
+          {showAshasList && (
+            <div className="pt-3 border-t border-slate-100">
+              {connectedAshas.length === 0 ? (
+                <p className="text-xs text-slate-500 italic">
+                  No ASHA workers have linked to your area code yet. Share <span className="font-mono font-bold text-[#0A2540]">{connectorCode}</span> with your area ASHAs.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {connectedAshas.map(asha => (
+                    <div key={asha.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-bold text-[#0A2540] truncate">{asha.name}</div>
+                        <div className="text-[11px] text-slate-500 truncate">{asha.location}</div>
+                      </div>
+                      <span className="text-[11px] font-mono font-semibold text-slate-600 shrink-0">{asha.phone}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Metrics Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
