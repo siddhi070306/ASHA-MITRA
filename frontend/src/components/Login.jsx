@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Activity, Phone, Lock, Mail, ArrowRight, Globe, ChevronDown, MapPin, Check, User, Navigation, Loader2, Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react';
+import { Activity, Phone, Lock, Mail, ArrowRight, Globe, ChevronDown, MapPin, Check, User, Navigation, Loader2, Eye, EyeOff, KeyRound, ShieldCheck, Link2 } from 'lucide-react';
 import { reverseGeocode, resolveLocationCoordinates } from '../utils/hospitals';
 import { useLanguage } from '../context/LanguageContext';
 import { API_BASE_URL, GOOGLE_CLIENT_ID } from '../config';
+import AreaDoctorConnector from './AreaDoctorConnector';
 
 function getPasswordChecks(pwd) {
   const value = typeof pwd === 'string' ? pwd : '';
@@ -249,7 +250,17 @@ export default function Login({
 }) {
   const { language, setLanguage, t } = useLanguage();
 
-  const [isRegistering, setIsRegistering] = useState(false);
+  const [initialConnectorCode] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const connector = params.get('connector') || params.get('area');
+      return connector && connector.trim() ? connector.trim().toUpperCase() : '';
+    } catch {
+      return '';
+    }
+  });
+
+  const [isRegistering, setIsRegistering] = useState(() => Boolean(initialConnectorCode));
   const [regName, setRegName] = useState('');
   const [regPhone, setRegPhone] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -257,6 +268,8 @@ export default function Login({
   const [regRole, setRegRole] = useState('ASHA Worker');
   const [regLocation, setRegLocation] = useState('');
   const [regCoords, setRegCoords] = useState(null);
+  const [regAssignedDoctorId, setRegAssignedDoctorId] = useState('');
+  const [regDoctorCode, setRegDoctorCode] = useState(() => initialConnectorCode);
   const [regError, setRegError] = useState('');
   const [regLoading, setRegLoading] = useState(false);
   const [isGoogleCompleting, setIsGoogleCompleting] = useState(false);
@@ -381,7 +394,11 @@ export default function Login({
           phone: regPhone,
           role: regRole || 'ASHA Worker',
           location: targetLoc,
-          coordinates: coords
+          coordinates: coords,
+          ...(regRole !== 'Doctor' ? {
+            doctorCode: regDoctorCode.trim() || undefined,
+            assignedDoctorId: regAssignedDoctorId || undefined
+          } : {})
         })
       });
       const data = await response.json();
@@ -596,7 +613,11 @@ export default function Login({
         password: cleanPass,
         role: regRole === 'Doctor' ? 'Doctor' : 'ASHA Worker',
         location: cleanLoc,
-        coordinates: coords
+        coordinates: coords,
+        ...(regRole !== 'Doctor' ? {
+          doctorCode: regDoctorCode.trim() || undefined,
+          assignedDoctorId: regAssignedDoctorId || undefined
+        } : {})
       });
     } catch (err) {
       setRegError(err.message || 'Registration failed.');
@@ -755,6 +776,26 @@ export default function Login({
                   gpsSuccess={gpsSuccess}
                   gpsMsg={gpsMsg}
                 />
+
+                {regRole === 'Doctor' ? (
+                  <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start gap-2">
+                    <Link2 className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                    <span>
+                      A unique <b>Area Connector Code &amp; Shareable Link</b> will be generated for your Doctor portal so local ASHAs route patients only to you.
+                    </span>
+                  </div>
+                ) : (
+                  <AreaDoctorConnector
+                    selectedDoctorId={regAssignedDoctorId}
+                    doctorCode={regDoctorCode}
+                    onSelectDoctor={({ assignedDoctorId, doctorCode }) => {
+                      setRegAssignedDoctorId(assignedDoctorId || '');
+                      setRegDoctorCode(doctorCode || '');
+                    }}
+                    locationQuery={regLocation}
+                    coords={regCoords}
+                  />
+                )}
 
 
 
@@ -1199,6 +1240,26 @@ export default function Login({
                   gpsSuccess={gpsSuccess}
                   gpsMsg={gpsMsg}
                 />
+
+                {regRole === 'Doctor' ? (
+                  <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start gap-2">
+                    <Link2 className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                    <span>
+                      A unique <b>Area Connector Code &amp; Shareable Link</b> will be generated for your Doctor portal so local ASHAs route patients only to you.
+                    </span>
+                  </div>
+                ) : (
+                  <AreaDoctorConnector
+                    selectedDoctorId={regAssignedDoctorId}
+                    doctorCode={regDoctorCode}
+                    onSelectDoctor={({ assignedDoctorId, doctorCode }) => {
+                      setRegAssignedDoctorId(assignedDoctorId || '');
+                      setRegDoctorCode(doctorCode || '');
+                    }}
+                    locationQuery={regLocation}
+                    coords={regCoords}
+                  />
+                )}
 
 
 
