@@ -1,10 +1,13 @@
-import React from 'react';
-import { Mic, UserPlus, Users, ChevronRight, Home, Activity } from 'lucide-react';
+import React, { useState } from 'react';
+import { Mic, UserPlus, Users, ChevronRight, Home, Activity, Link2, Stethoscope, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { formatDateTime } from '../utils/dateUtils';
+import AreaDoctorConnector from './AreaDoctorConnector';
 
 export default function Dashboard({
   user,
+  userCoords,
+  onLinkDoctor,
   patientsCount,
   triagesTodayCount,
   redAlertsCount,
@@ -16,6 +19,24 @@ export default function Dashboard({
   setSelectedHistoryItem
 }) {
   const { t } = useLanguage();
+  const [showConnectorEditor, setShowConnectorEditor] = useState(false);
+  const [selectedDoctorId, setSelectedDoctorId] = useState(user?.assignedDoctorId || '');
+  const [doctorCode, setDoctorCode] = useState(user?.areaCode || '');
+  const [savingLink, setSavingLink] = useState(false);
+
+  const handleSaveDoctorLink = async () => {
+    if (!onLinkDoctor || (!selectedDoctorId && !doctorCode.trim())) return;
+    setSavingLink(true);
+    const ok = await onLinkDoctor({
+      assignedDoctorId: selectedDoctorId || undefined,
+      doctorCode: doctorCode.trim() || undefined
+    });
+    setSavingLink(false);
+    if (ok) {
+      setShowConnectorEditor(false);
+    }
+  };
+
   return (
     <div className="space-y-6 fade-in-view">
       <h1 className="font-heading text-3xl font-extrabold text-[#0A2540]">{t('namaste')}, {user.name.split(' ')[0]} 🙏</h1>
@@ -47,6 +68,104 @@ export default function Dashboard({
             {t('start_voice_triage')}
           </button>
         </div>
+      </div>
+
+      {/* Area Doctor Connector Card */}
+      <div className={`rounded-2xl border p-4 shadow-soft transition-all ${
+        user?.assignedDoctorId
+          ? 'bg-white border-emerald-200'
+          : 'bg-amber-50/90 border-amber-300'
+      }`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              user?.assignedDoctorId ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+            }`}>
+              {user?.assignedDoctorId ? <CheckCircle2 className="w-5 h-5" /> : <AlertTriangle className="w-5 h-5" />}
+            </div>
+            <div>
+              {user?.assignedDoctorId ? (
+                <>
+                  <div className="text-[10px] font-black uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+                    <Stethoscope className="w-3.5 h-3.5" />
+                    Connected Area Doctor
+                  </div>
+                  <div className="text-sm font-extrabold text-[#0A2540]">
+                    {user.assignedDoctorName || 'Assigned Medical Officer'}
+                    {user.assignedDoctorLocation ? (
+                      <span className="text-xs font-semibold text-slate-500"> · {user.assignedDoctorLocation}</span>
+                    ) : null}
+                  </div>
+                  {user.areaCode && (
+                    <span className="text-[11px] font-mono font-bold text-slate-500">
+                      Connector Code: {user.areaCode}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="text-xs font-extrabold text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5" />
+                    Connect to Your Area Doctor
+                  </div>
+                  <p className="text-xs text-amber-800 font-medium mt-0.5">
+                    Link your account to your local PHC Doctor so your patients and triage requests go directly to them for verification.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedDoctorId(user?.assignedDoctorId || '');
+              setDoctorCode(user?.areaCode || '');
+              setShowConnectorEditor(prev => !prev);
+            }}
+            className={`px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer ${
+              user?.assignedDoctorId
+                ? 'bg-slate-100 hover:bg-slate-200 text-[#0A2540]'
+                : 'bg-[#0A2540] hover:bg-[#123152] text-white'
+            }`}
+          >
+            {showConnectorEditor ? 'Close' : user?.assignedDoctorId ? 'Change Doctor' : 'Link Area Doctor'}
+          </button>
+        </div>
+
+        {showConnectorEditor && (
+          <div className="mt-4 pt-4 border-t border-slate-200 space-y-3">
+            <AreaDoctorConnector
+              selectedDoctorId={selectedDoctorId}
+              doctorCode={doctorCode}
+              onSelectDoctor={({ assignedDoctorId, doctorCode: nextCode }) => {
+                setSelectedDoctorId(assignedDoctorId || '');
+                setDoctorCode(nextCode || '');
+              }}
+              locationQuery={user?.location || ''}
+              coords={userCoords || user?.coordinates || null}
+              compact
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowConnectorEditor(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingLink || (!selectedDoctorId && !doctorCode.trim())}
+                onClick={handleSaveDoctorLink}
+                className="px-4 py-2 rounded-xl bg-[#E07A5F] hover:bg-[#D46A4F] text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                {savingLink && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Save Doctor Link
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Dashboard Quick Actions Grid */}
