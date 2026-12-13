@@ -110,6 +110,14 @@ const otpVerifyLimiter = rateLimit({
   message: { error: 'Too many OTP verification attempts. Please try again later.' }
 });
 
+const directoryLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many directory lookup requests. Please try again shortly.' }
+});
+
 let isMongoConnected = false;
 let mongoConnectPromise = null;
 
@@ -213,6 +221,7 @@ function sanitizeUser(user) {
   if (!user) return null;
   const raw = typeof user.toObject === 'function' ? user.toObject() : { ...user };
   const id = (raw._id || raw.id || '').toString();
+  const assignedDoctorId = raw.assignedDoctorId ? raw.assignedDoctorId.toString() : null;
   delete raw.password;
   delete raw.resetOtpHash;
   delete raw.resetOtpExpires;
@@ -220,7 +229,158 @@ function sanitizeUser(user) {
   delete raw.resetOtpRequestedAt;
   delete raw.failedLoginAttempts;
   delete raw.lockUntil;
-  return { ...raw, id };
+  return {
+    ...raw,
+    id,
+    assignedDoctorId,
+    areaCode: raw.areaCode || '',
+    assignedDoctorName: raw.assignedDoctorName || '',
+    assignedDoctorLocation: raw.assignedDoctorLocation || ''
+  };
+}
+
+function normalizeAreaCode(code) {
+  return typeof code === 'string' ? code.trim().toUpperCase() : '';
+}
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  if (
+    !Number.isFinite(lat1) || !Number.isFinite(lon1) ||
+    !Number.isFinite(lat2) || !Number.isFinite(lon2)
+  ) {
+    return null;
+  }
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function generateUniqueDoctorCode() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 15; attempt++) {
+    let suffix = '';
+    for (let i = 0; i < 5; i++) {
+      suffix += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    const code = `DR-${suffix}`;
+    if (isMongoConnected) {
+      const exists = await User.exists({ areaCode: code });
+      if (!exists) return code;
+    } else {
+      const users = getJsonUsers();
+      if (!users.some(u => normalizeAreaCode(u.areaCode) === code)) return code;
+    }
+  }
+  return `DR-${Date.now().toString(36).slice(-5).toUpperCase()}`;
+}
+
+async function ensureDoctorAreaCode(user) {
+  if (!user || user.role !== 'Doctor' || normalizeAreaCode(user.areaCode)) {
+    return user;
+  }
+  user.areaCode = await generateUniqueDoctorCode();
+  await saveUserRecord(user);
+  return user;
+}
+
+async function findDoctorByCodeOrId({ doctorCode, assignedDoctorId }) {
+  const cleanCode = normalizeAreaCode(doctorCode);
+  const cleanId = typeof assignedDoctorId === 'string' ? assignedDoctorId.trim() : '';
+  if (!cleanCode && !cleanId) {
+    return { doctor: null, error: null };
+  }
+
+  let doctor = null;
+  if (cleanCode) {
+    if (isMongoConnected) {
+      doctor = await User.findOne({ role: 'Doctor', areaCode: cleanCode });
+    } else {
+      doctor = getJsonUsers().find(
+        u => u.role === 'Doctor' && normalizeAreaCode(u.areaCode) === cleanCode
+      ) || null;
+    }
+    if (!doctor) {
+      return { doctor: null, error: `No registered Doctor found for connector code "${cleanCode}".` };
+    }
+    return { doctor, error: null };
+  }
+
+  if (isMongoConnected) {
+    if (!mongoose.Types.ObjectId.isValid(cleanId)) {
+      return { doctor: null, error: 'Selected Area Doctor ID is invalid.' };
+    }
+    doctor = await User.findOne({ _id: cleanId, role: 'Doctor' });
+  } else {
+    doctor = getJsonUsers().find(
+      u => u.role === 'Doctor' && String(u.id) === String(cleanId)
+    ) || null;
+  }
+
+  if (!doctor) {
+    return { doctor: null, error: 'Selected Area Doctor was not found.' };
+  }
+  return { doctor, error: null };
+}
+
+async function getDoctorLinkedAshaIds(doctorId) {
+  if (!doctorId) return [];
+  if (isMongoConnected) {
+    if (!mongoose.Types.ObjectId.isValid(doctorId)) return [];
+    const ashas = await User.find({
+      role: 'ASHA Worker',
+      assignedDoctorId: doctorId
+    }).select('_id');
+    return ashas.map(a => a._id.toString());
+  }
+  return getJsonUsers()
+    .filter(u => u.role !== 'Doctor' && String(u.assignedDoctorId) === String(doctorId))
+    .map(u => String(u.id));
+}
+
+async function linkUnassignedAshaRecords(ashaId, doctorId, areaCode) {
+  if (!ashaId || !doctorId) return;
+  if (isMongoConnected) {
+    if (!mongoose.Types.ObjectId.isValid(ashaId) || !mongoose.Types.ObjectId.isValid(doctorId)) return;
+    await Promise.all([
+      Patient.updateMany(
+        { createdBy: ashaId, $or: [{ assignedDoctorId: null }, { assignedDoctorId: { $exists: false } }] },
+        { $set: { assignedDoctorId: doctorId, areaCode: areaCode || '' } }
+      ),
+      Triage.updateMany(
+        { ashaId, $or: [{ assignedDoctorId: null }, { assignedDoctorId: { $exists: false } }] },
+        { $set: { assignedDoctorId: doctorId, areaCode: areaCode || '' } }
+      )
+    ]);
+    return;
+  }
+
+  const patients = getJsonData(PATIENTS_FILE);
+  let patientsChanged = false;
+  const updatedPatients = patients.map(p => {
+    if (String(p.createdBy) === String(ashaId) && !p.assignedDoctorId) {
+      patientsChanged = true;
+      return { ...p, assignedDoctorId: String(doctorId), areaCode: areaCode || '' };
+    }
+    return p;
+  });
+  if (patientsChanged) saveJsonData(PATIENTS_FILE, updatedPatients);
+
+  const triages = getJsonData(TRIAGE_FILE);
+  let triagesChanged = false;
+  const updatedTriages = triages.map(t => {
+    if (String(t.ashaId) === String(ashaId) && !t.assignedDoctorId) {
+      triagesChanged = true;
+      return { ...t, assignedDoctorId: String(doctorId), areaCode: areaCode || '' };
+    }
+    return t;
+  });
+  if (triagesChanged) saveJsonData(TRIAGE_FILE, updatedTriages);
 }
 
 function signSessionToken(user) {
@@ -402,6 +562,7 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
         user.googleId = googleId;
         await saveUserRecord(user);
       }
+      await ensureDoctorAreaCode(user);
       const token = signSessionToken(user);
       return res.json({
         message: 'Google login successful',
@@ -423,7 +584,10 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
 // POST /api/auth/google/register - Complete Registration with Google Auth
 app.post('/api/auth/google/register', authLimiter, async (req, res) => {
   try {
-    const { idToken, name, phone, role, location, coordinates, doctorInviteCode } = req.body;
+    const {
+      idToken, name, phone, role, location, coordinates, doctorInviteCode,
+      doctorCode, assignedDoctorId
+    } = req.body;
 
     if (!idToken || !name || !phone || !location) {
       return res.status(400).json({ error: 'ID Token, Name, phone, and location are required.' });
@@ -440,6 +604,15 @@ app.post('/api/auth/google/register', authLimiter, async (req, res) => {
       return res.status(403).json({ error: inviteErr });
     }
 
+    let linkedDoctor = null;
+    if (selectedRole === 'ASHA Worker' && (doctorCode || assignedDoctorId)) {
+      const resolved = await findDoctorByCodeOrId({ doctorCode, assignedDoctorId });
+      if (resolved.error) {
+        return res.status(400).json({ error: resolved.error });
+      }
+      linkedDoctor = resolved.doctor;
+    }
+
     const googleUser = await verifyGoogleToken(idToken);
     if (!googleUser) {
       return res.status(401).json({ error: 'Invalid Google authentication token.' });
@@ -448,6 +621,7 @@ app.post('/api/auth/google/register', authLimiter, async (req, res) => {
     const { googleId, email } = googleUser;
     const existingGoogleUser = await findUserByGoogleOrEmail(googleId, email);
     if (existingGoogleUser) {
+      await ensureDoctorAreaCode(existingGoogleUser);
       const token = signSessionToken(existingGoogleUser);
       return res.status(200).json({
         message: 'Google account already registered. Logged in successfully!',
@@ -461,6 +635,10 @@ app.post('/api/auth/google/register', authLimiter, async (req, res) => {
       return res.status(409).json({ error: 'A user with this phone number is already registered.' });
     }
 
+    const areaCode = selectedRole === 'Doctor'
+      ? await generateUniqueDoctorCode()
+      : (linkedDoctor ? normalizeAreaCode(linkedDoctor.areaCode) : '');
+
     const newUser = await createUserRecord({
       name: name.trim(),
       phone: cleanPhone,
@@ -468,7 +646,11 @@ app.post('/api/auth/google/register', authLimiter, async (req, res) => {
       email,
       role: selectedRole,
       location: location.trim(),
-      coordinates
+      coordinates,
+      areaCode,
+      assignedDoctorId: linkedDoctor ? (linkedDoctor._id || linkedDoctor.id) : null,
+      assignedDoctorName: linkedDoctor ? linkedDoctor.name : '',
+      assignedDoctorLocation: linkedDoctor ? linkedDoctor.location : ''
     });
 
     const token = signSessionToken(newUser);
@@ -486,7 +668,10 @@ app.post('/api/auth/google/register', authLimiter, async (req, res) => {
 // POST /api/auth/register - Register User
 app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
-    const { name, phone, email, password, role, location, coordinates, doctorInviteCode } = req.body;
+    const {
+      name, phone, email, password, role, location, coordinates, doctorInviteCode,
+      doctorCode, assignedDoctorId
+    } = req.body;
 
     if (!name || !phone || !email || !password || !location) {
       return res.status(400).json({ error: 'Name, phone, email, password, and location are required.' });
@@ -515,6 +700,15 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       return res.status(403).json({ error: inviteErr });
     }
 
+    let linkedDoctor = null;
+    if (selectedRole === 'ASHA Worker' && (doctorCode || assignedDoctorId)) {
+      const resolved = await findDoctorByCodeOrId({ doctorCode, assignedDoctorId });
+      if (resolved.error) {
+        return res.status(400).json({ error: resolved.error });
+      }
+      linkedDoctor = resolved.doctor;
+    }
+
     if (await findUserByPhone(cleanPhone)) {
       return res.status(409).json({ error: 'An account with this phone number is already registered. Please sign in.' });
     }
@@ -522,6 +716,10 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     if (await findUserByEmail(cleanEmail)) {
       return res.status(409).json({ error: 'An account with this email address is already registered. Please sign in.' });
     }
+
+    const areaCode = selectedRole === 'Doctor'
+      ? await generateUniqueDoctorCode()
+      : (linkedDoctor ? normalizeAreaCode(linkedDoctor.areaCode) : '');
 
     const passwordHash = await bcrypt.hash(cleanPass, BCRYPT_ROUNDS);
     const newUser = await createUserRecord({
@@ -531,7 +729,11 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       password: passwordHash,
       role: selectedRole,
       location: location.trim(),
-      coordinates
+      coordinates,
+      areaCode,
+      assignedDoctorId: linkedDoctor ? (linkedDoctor._id || linkedDoctor.id) : null,
+      assignedDoctorName: linkedDoctor ? linkedDoctor.name : '',
+      assignedDoctorLocation: linkedDoctor ? linkedDoctor.location : ''
     });
 
     const token = signSessionToken(newUser);
@@ -592,6 +794,8 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       await saveUserRecord(userByPhone);
     }
 
+    await ensureDoctorAreaCode(userByPhone);
+
     const token = signSessionToken(userByPhone);
     return res.json({
       message: 'Login successful',
@@ -601,6 +805,170 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   } catch (error) {
     console.error('Login Error:', error);
     res.status(500).json({ error: 'Server login error' });
+  }
+});
+
+// GET /api/auth/me - Refresh authenticated user profile (ensures Doctor areaCode exists)
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  try {
+    const user = await findUserById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    await ensureDoctorAreaCode(user);
+    return res.json({ user: sanitizeUser(user) });
+  } catch (error) {
+    console.error('Fetch Current User Error:', error);
+    return res.status(500).json({ error: 'Failed to load user profile.' });
+  }
+});
+
+// GET /api/doctors/nearby - Public Area Doctor Directory (no PII exposed)
+app.get('/api/doctors/nearby', directoryLimiter, async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const code = normalizeAreaCode(req.query.code);
+    const lat = req.query.lat !== undefined && req.query.lat !== '' ? Number(req.query.lat) : null;
+    const lng = req.query.lng !== undefined && req.query.lng !== '' ? Number(req.query.lng) : null;
+
+    let doctors = [];
+    if (isMongoConnected) {
+      const mongoQuery = { role: 'Doctor' };
+      if (code) {
+        mongoQuery.areaCode = code;
+      }
+      doctors = await User.find(mongoQuery)
+        .select('name location areaCode coordinates geoLocation')
+        .limit(100);
+    } else {
+      doctors = getJsonUsers().filter(u => {
+        if (u.role !== 'Doctor') return false;
+        if (code && normalizeAreaCode(u.areaCode) !== code) return false;
+        return true;
+      });
+    }
+
+    const formatted = [];
+    for (const doc of doctors) {
+      await ensureDoctorAreaCode(doc);
+      const raw = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+      const docLat = raw.coordinates?.latitude ?? raw.geoLocation?.coordinates?.[1] ?? null;
+      const docLng = raw.coordinates?.longitude ?? raw.geoLocation?.coordinates?.[0] ?? null;
+      const distanceKm = (lat !== null && lng !== null && docLat !== null && docLng !== null)
+        ? Number(haversineKm(lat, lng, Number(docLat), Number(docLng)).toFixed(1))
+        : null;
+
+      const nameStr = (raw.name || '').toLowerCase();
+      const locStr = (raw.location || '').toLowerCase();
+      const codeStr = (raw.areaCode || '').toLowerCase();
+
+      if (q && !code) {
+        const terms = q.split(/[\s,()]+/).filter(t => t.length >= 2);
+        const textMatch = nameStr.includes(q) || locStr.includes(q) || codeStr.includes(q) ||
+          terms.some(term => locStr.includes(term) || nameStr.includes(term));
+        // If user also supplied GPS coordinates, keep nearby doctors even if location phrasing differs
+        if (!textMatch && (distanceKm === null || distanceKm > 75)) {
+          continue;
+        }
+      }
+
+      formatted.push({
+        id: (raw._id || raw.id).toString(),
+        name: raw.name,
+        location: raw.location,
+        areaCode: raw.areaCode || '',
+        distanceKm
+      });
+    }
+
+    formatted.sort((a, b) => {
+      if (a.distanceKm !== null && b.distanceKm !== null) return a.distanceKm - b.distanceKm;
+      if (a.distanceKm !== null) return -1;
+      if (b.distanceKm !== null) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return res.json({ doctors: formatted.slice(0, 20) });
+  } catch (error) {
+    console.error('Nearby Doctors Directory Error:', error);
+    return res.status(500).json({ error: 'Failed to load area doctors.' });
+  }
+});
+
+// PUT /api/asha/link-doctor - Link or Update Assigned Area Doctor for an ASHA Worker
+app.put('/api/asha/link-doctor', requireAuth, requireRole('ASHA Worker'), async (req, res) => {
+  try {
+    const { doctorCode, assignedDoctorId } = req.body || {};
+    if (!doctorCode && !assignedDoctorId) {
+      return res.status(400).json({ error: 'Please provide a Doctor Connector Code or select an Area Doctor.' });
+    }
+
+    const resolved = await findDoctorByCodeOrId({ doctorCode, assignedDoctorId });
+    if (resolved.error || !resolved.doctor) {
+      return res.status(400).json({ error: resolved.error || 'Area Doctor not found.' });
+    }
+
+    const doctor = resolved.doctor;
+    await ensureDoctorAreaCode(doctor);
+    const doctorId = (doctor._id || doctor.id).toString();
+    const doctorAreaCode = normalizeAreaCode(doctor.areaCode);
+
+    const ashaUser = await findUserById(req.user.id);
+    if (!ashaUser) {
+      return res.status(404).json({ error: 'ASHA account not found.' });
+    }
+
+    ashaUser.assignedDoctorId = doctor._id || doctor.id;
+    ashaUser.assignedDoctorName = doctor.name;
+    ashaUser.assignedDoctorLocation = doctor.location;
+    ashaUser.areaCode = doctorAreaCode;
+    await saveUserRecord(ashaUser);
+
+    await linkUnassignedAshaRecords(ashaUser._id || ashaUser.id, doctor._id || doctor.id, doctorAreaCode);
+
+    return res.json({
+      message: `Connected to ${doctor.name} (${doctor.location})`,
+      user: sanitizeUser(ashaUser)
+    });
+  } catch (error) {
+    console.error('Link Doctor Error:', error);
+    return res.status(500).json({ error: 'Failed to connect ASHA worker to Area Doctor.' });
+  }
+});
+
+// GET /api/doctor/connected-ashas - List ASHA Workers connected to this Doctor
+app.get('/api/doctor/connected-ashas', requireAuth, requireRole('Doctor', 'ANM Supervisor'), async (req, res) => {
+  try {
+    let ashas = [];
+    if (isMongoConnected) {
+      if (!mongoose.Types.ObjectId.isValid(req.user.id)) {
+        return res.json({ ashas: [] });
+      }
+      ashas = await User.find({
+        role: 'ASHA Worker',
+        assignedDoctorId: req.user.id
+      }).select('name phone location createdAt').sort({ createdAt: -1 });
+    } else {
+      ashas = getJsonUsers().filter(
+        u => u.role !== 'Doctor' && String(u.assignedDoctorId) === String(req.user.id)
+      );
+    }
+
+    const formatted = ashas.map(a => {
+      const raw = typeof a.toObject === 'function' ? a.toObject() : a;
+      return {
+        id: (raw._id || raw.id).toString(),
+        name: raw.name,
+        phone: raw.phone,
+        location: raw.location,
+        createdAt: raw.createdAt || null
+      };
+    });
+
+    return res.json({ ashas: formatted });
+  } catch (error) {
+    console.error('Connected ASHAs Error:', error);
+    return res.status(500).json({ error: 'Failed to load connected ASHA workers.' });
   }
 });
 
@@ -812,7 +1180,7 @@ function formatTriageDate(dateVal) {
   });
 }
 
-// GET /api/patients - Fetch Patients (Doctor sees all, ASHA sees own registered patients)
+// GET /api/patients - Fetch Patients (Doctor sees only patients assigned to them / their connected ASHAs; ASHA sees own)
 app.get('/api/patients', requireAuth, async (req, res) => {
   try {
     const canViewAll = isSupervisorOrDoctor(req.user.role);
@@ -823,6 +1191,20 @@ app.get('/api/patients', requireAuth, async (req, res) => {
           return res.json([]);
         }
         query = { createdBy: req.user.id };
+      } else {
+        const linkedAshaIds = await getDoctorLinkedAshaIds(req.user.id);
+        const orClauses = [];
+        if (mongoose.Types.ObjectId.isValid(req.user.id)) {
+          orClauses.push({ assignedDoctorId: req.user.id });
+          orClauses.push({ createdBy: req.user.id });
+        }
+        if (linkedAshaIds.length > 0) {
+          orClauses.push({
+            createdBy: { $in: linkedAshaIds },
+            $or: [{ assignedDoctorId: null }, { assignedDoctorId: { $exists: false } }]
+          });
+        }
+        query = orClauses.length > 0 ? { $or: orClauses } : { _id: null };
       }
       const patients = await Patient.find(query).sort({ createdAt: -1 });
       const formatted = patients.map(p => {
@@ -832,9 +1214,15 @@ app.get('/api/patients', requireAuth, async (req, res) => {
       return res.json(formatted);
     }
     const patients = getJsonData(PATIENTS_FILE);
-    const filtered = canViewAll
-      ? patients
-      : patients.filter(p => String(p.createdBy) === String(req.user.id));
+    if (!canViewAll) {
+      return res.json(patients.filter(p => String(p.createdBy) === String(req.user.id)));
+    }
+    const linkedAshaIds = await getDoctorLinkedAshaIds(req.user.id);
+    const filtered = patients.filter(p =>
+      String(p.assignedDoctorId) === String(req.user.id) ||
+      String(p.createdBy) === String(req.user.id) ||
+      (!p.assignedDoctorId && p.createdBy && linkedAshaIds.includes(String(p.createdBy)))
+    );
     return res.json(filtered);
   } catch (error) {
     console.error('Fetch Patients Error:', error);
@@ -851,6 +1239,13 @@ app.post('/api/patients', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'Name, age, gender, and village are required.' });
     }
 
+    const currentUser = await findUserById(req.user.id);
+    const isDoctorUser = isSupervisorOrDoctor(req.user.role);
+    const resolvedDoctorId = isDoctorUser
+      ? req.user.id
+      : (currentUser?.assignedDoctorId ? currentUser.assignedDoctorId.toString() : null);
+    const resolvedAreaCode = normalizeAreaCode(currentUser?.areaCode);
+
     if (isMongoConnected) {
       const newPatient = new Patient({
         name: String(name).trim(),
@@ -859,7 +1254,9 @@ app.post('/api/patients', requireAuth, async (req, res) => {
         village: String(village).trim(),
         phone: phone || '',
         notes: notes || '',
-        createdBy: mongoose.Types.ObjectId.isValid(createdBy) ? createdBy : null
+        createdBy: mongoose.Types.ObjectId.isValid(createdBy) ? createdBy : null,
+        assignedDoctorId: resolvedDoctorId && mongoose.Types.ObjectId.isValid(resolvedDoctorId) ? resolvedDoctorId : null,
+        areaCode: resolvedAreaCode
       });
       await newPatient.save();
       const obj = newPatient.toObject();
@@ -876,6 +1273,8 @@ app.post('/api/patients', requireAuth, async (req, res) => {
       phone: phone || '',
       notes: notes || '',
       createdBy: createdBy || null,
+      assignedDoctorId: resolvedDoctorId || null,
+      areaCode: resolvedAreaCode,
       createdAt: new Date().toISOString()
     };
     patients.unshift(newPatient);
@@ -887,7 +1286,7 @@ app.post('/api/patients', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/triage - Fetch Triage History (Doctor sees all, ASHA sees own triages)
+// GET /api/triage - Fetch Triage History (Doctor sees only triages from their assigned/connected ASHAs; ASHA sees own)
 app.get('/api/triage', requireAuth, async (req, res) => {
   try {
     const canViewAll = isSupervisorOrDoctor(req.user.role);
@@ -900,6 +1299,20 @@ app.get('/api/triage', requireAuth, async (req, res) => {
         }
         if (req.user.name) {
           orClauses.push({ ashaName: req.user.name });
+        }
+        query = orClauses.length > 0 ? { $or: orClauses } : { _id: null };
+      } else {
+        const linkedAshaIds = await getDoctorLinkedAshaIds(req.user.id);
+        const orClauses = [];
+        if (mongoose.Types.ObjectId.isValid(req.user.id)) {
+          orClauses.push({ assignedDoctorId: req.user.id });
+          orClauses.push({ verifiedById: req.user.id });
+        }
+        if (linkedAshaIds.length > 0) {
+          orClauses.push({
+            ashaId: { $in: linkedAshaIds },
+            $or: [{ assignedDoctorId: null }, { assignedDoctorId: { $exists: false } }]
+          });
         }
         query = orClauses.length > 0 ? { $or: orClauses } : { _id: null };
       }
@@ -915,12 +1328,19 @@ app.get('/api/triage', requireAuth, async (req, res) => {
       return res.json(formatted);
     }
     const records = getJsonData(TRIAGE_FILE);
-    const filtered = canViewAll
-      ? records
-      : records.filter(r =>
-          (r.ashaId && String(r.ashaId) === String(req.user.id)) ||
-          (r.ashaName && r.ashaName === req.user.name)
-        );
+    if (!canViewAll) {
+      const filtered = records.filter(r =>
+        (r.ashaId && String(r.ashaId) === String(req.user.id)) ||
+        (r.ashaName && r.ashaName === req.user.name)
+      );
+      return res.json(filtered);
+    }
+    const linkedAshaIds = await getDoctorLinkedAshaIds(req.user.id);
+    const filtered = records.filter(r =>
+      String(r.assignedDoctorId) === String(req.user.id) ||
+      String(r.verifiedById) === String(req.user.id) ||
+      (!r.assignedDoctorId && r.ashaId && linkedAshaIds.includes(String(r.ashaId)))
+    );
     return res.json(filtered);
   } catch (error) {
     console.error('Fetch Triage Error:', error);
@@ -947,6 +1367,12 @@ app.post('/api/triage', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'Patient name, ASHA name, and urgency are required.' });
     }
 
+    const currentUser = await findUserById(req.user.id);
+    const resolvedDoctorId = isDoctorUser
+      ? req.user.id
+      : (currentUser?.assignedDoctorId ? currentUser.assignedDoctorId.toString() : null);
+    const resolvedAreaCode = normalizeAreaCode(currentUser?.areaCode);
+
     const currentFormattedDate = date || formatTriageDate();
     const resolvedDetails = patientDetails || (patientAge && patientGender ? `${patientAge} years · ${patientGender}` : '');
 
@@ -960,6 +1386,8 @@ app.post('/api/triage', requireAuth, async (req, res) => {
         village,
         ashaId: mongoose.Types.ObjectId.isValid(req.user.id) ? req.user.id : undefined,
         ashaName,
+        assignedDoctorId: resolvedDoctorId && mongoose.Types.ObjectId.isValid(resolvedDoctorId) ? resolvedDoctorId : null,
+        areaCode: resolvedAreaCode,
         language: language || '',
         urgency,
         symptoms: symptoms || [],
@@ -1001,6 +1429,8 @@ app.post('/api/triage', requireAuth, async (req, res) => {
       village,
       ashaId: req.user.id,
       ashaName,
+      assignedDoctorId: resolvedDoctorId || null,
+      areaCode: resolvedAreaCode,
       language: language || '',
       urgency,
       symptoms: symptoms || [], vitals: vitals || {}, advice: advice || '',
@@ -1039,6 +1469,14 @@ app.put('/api/triage/:id/verify', requireAuth, requireRole('Doctor', 'ANM Superv
       return res.status(400).json({ error: 'Doctor name (verifiedBy) is required.' });
     }
 
+    const linkedAshaIds = await getDoctorLinkedAshaIds(req.user.id);
+    const canVerifyRecord = (record) => {
+      if (record.assignedDoctorId && String(record.assignedDoctorId) === String(req.user.id)) return true;
+      if (record.verifiedById && String(record.verifiedById) === String(req.user.id)) return true;
+      if (!record.assignedDoctorId && record.ashaId && linkedAshaIds.includes(String(record.ashaId))) return true;
+      return false;
+    };
+
     if (isMongoConnected) {
       if (!mongoose.Types.ObjectId.isValid(id)) {
         return res.status(404).json({ error: 'Triage record not found' });
@@ -1047,7 +1485,13 @@ app.put('/api/triage/:id/verify', requireAuth, requireRole('Doctor', 'ANM Superv
       if (!triage) {
         return res.status(404).json({ error: 'Triage record not found' });
       }
+      if (!canVerifyRecord(triage)) {
+        return res.status(403).json({ error: 'Access denied: this triage record belongs to another area doctor.' });
+      }
 
+      if (!triage.assignedDoctorId && mongoose.Types.ObjectId.isValid(req.user.id)) {
+        triage.assignedDoctorId = req.user.id;
+      }
       triage.doctorVerificationStatus = 'verified';
       triage.verifiedById = mongoose.Types.ObjectId.isValid(req.user.id) ? req.user.id : undefined;
       triage.verifiedBy = verifiedBy;
@@ -1071,9 +1515,13 @@ app.put('/api/triage/:id/verify', requireAuth, requireRole('Doctor', 'ANM Superv
     if (index === -1) {
       return res.status(404).json({ error: 'Triage record not found' });
     }
+    if (!canVerifyRecord(records[index])) {
+      return res.status(403).json({ error: 'Access denied: this triage record belongs to another area doctor.' });
+    }
 
     records[index] = {
       ...records[index],
+      assignedDoctorId: records[index].assignedDoctorId || req.user.id,
       doctorVerificationStatus: 'verified',
       verifiedById: req.user.id,
       verifiedBy,
