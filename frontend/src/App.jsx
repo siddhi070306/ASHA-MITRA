@@ -444,6 +444,21 @@ function App() {
 
     syncAccountData(user.id);
 
+    authFetch('/api/auth/me')
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        if (data.user) {
+          setUser(prev => {
+            if (!prev || String(prev.id) !== String(data.user.id)) return prev;
+            const merged = { ...prev, ...data.user };
+            localStorage.setItem('asha_user', JSON.stringify(merged));
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+
     const onFocus = () => syncAccountData(user.id);
     window.addEventListener('focus', onFocus);
     const intervalId = setInterval(() => syncAccountData(user.id), 15000);
@@ -516,6 +531,35 @@ function App() {
     } catch (err) {
       console.error('Backend triage save failed:', err);
       showToast('Network error: could not save triage to database.', 'error');
+    }
+  };
+
+  const handleLinkDoctor = async ({ assignedDoctorId, doctorCode }) => {
+    try {
+      const response = await authFetch('/api/asha/link-doctor', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignedDoctorId: assignedDoctorId || undefined,
+          doctorCode: doctorCode || undefined
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.error || 'Could not link to Area Doctor.', 'error');
+        return false;
+      }
+      if (data.user) {
+        setUser(data.user);
+        localStorage.setItem('asha_user', JSON.stringify(data.user));
+      }
+      showToast(data.message || 'Area Doctor linked successfully!');
+      await syncAccountData(user?.id);
+      return true;
+    } catch (err) {
+      console.error('Link doctor failed:', err);
+      showToast('Network error while linking Area Doctor.', 'error');
+      return false;
     }
   };
 
@@ -781,6 +825,8 @@ function App() {
             {currentView === 'home' && (
               <Dashboard 
                 user={user}
+                userCoords={userCoords}
+                onLinkDoctor={handleLinkDoctor}
                 patientsCount={patients.length}
                 triagesTodayCount={triagesTodayCount}
                 redAlertsCount={redAlertsCount}
