@@ -18,6 +18,19 @@ const triageSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  assignedDoctorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true
+  },
+  areaCode: {
+    type: String,
+    trim: true,
+    uppercase: true,
+    default: '',
+    index: true
+  },
   language: String,
   transcript: String,
   translation: String,

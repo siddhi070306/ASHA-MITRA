@@ -31,6 +31,19 @@ const patientSchema = new mongoose.Schema({
   createdBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
+  },
+  assignedDoctorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true
+  },
+  areaCode: {
+    type: String,
+    trim: true,
+    uppercase: true,
+    default: '',
+    index: true
   }
 }, {
   timestamps: true
