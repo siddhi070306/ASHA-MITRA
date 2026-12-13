@@ -87,6 +87,31 @@ const userSchema = new mongoose.Schema({
       type: [Number], // [longitude, latitude]
       default: [80.3500, 23.8000]
     }
+  },
+  // Area Connector Code (Doctors generate one; ASHAs store their linked Doctor's code)
+  areaCode: {
+    type: String,
+    trim: true,
+    uppercase: true,
+    index: true,
+    sparse: true
+  },
+  // Direct link from ASHA Worker to her Area Doctor
+  assignedDoctorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+    index: true
+  },
+  assignedDoctorName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  assignedDoctorLocation: {
+    type: String,
+    trim: true,
+    default: ''
   }
 }, {
   timestamps: true
